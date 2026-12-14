@@ -5,32 +5,34 @@
 
 import { useState, useMemo } from "react";
 import { Calculator, TrendingDown, ArrowRight } from "lucide-react";
-
-interface PlanOption {
-  id: string;
-  name: string;
-  price: number;
-  includedHours: number;
-}
-
-const COWORK_TIERS: PlanOption[] = [
-  { id: "standard", name: "Standard", price: 400, includedHours: 12 },
-  { id: "professional", name: "Professional", price: 600, includedHours: 18 },
-  { id: "elite", name: "Elite", price: 800, includedHours: 22 },
-];
+import { CoworkPlan, DEFAULT_COWORK_PLANS } from "../lib/coworkPlans";
 
 interface CoworkingCalculatorProps {
+  plans?: CoworkPlan[];
   onSelectPlan: (plan: { id: string; name: string; price: number }) => void;
 }
 
-export default function CoworkingCalculator({ onSelectPlan }: CoworkingCalculatorProps) {
+export default function CoworkingCalculator({ plans, onSelectPlan }: CoworkingCalculatorProps) {
   const [monthlyHours, setMonthlyHours] = useState<number>(12);
+
+  const activeTiers = useMemo(() => {
+    const source = plans && plans.length > 0 ? plans : DEFAULT_COWORK_PLANS;
+    return source
+      .filter((p) => p.active !== false && p.price > 0)
+      .map((p) => ({
+        id: p.id,
+        name: p.name,
+        price: Number(p.price),
+        includedHours: Number(p.includedHours) > 0 ? Number(p.includedHours) : 12,
+      }));
+  }, [plans]);
 
   const comparison = useMemo(() => {
     const avulsoTotal = monthlyHours * 100;
+    const tiers = activeTiers.length > 0 ? activeTiers : DEFAULT_COWORK_PLANS;
 
     // Evaluate total monthly cost of each cowork plan (including R$ 35/h extra if exceeding package hours)
-    const evaluated = COWORK_TIERS.map((tier) => {
+    const evaluated = tiers.map((tier) => {
       const extraHours = Math.max(0, monthlyHours - tier.includedHours);
       const totalCost = tier.price + extraHours * 35;
       return { ...tier, extraHours, totalCost };
@@ -49,7 +51,7 @@ export default function CoworkingCalculator({ onSelectPlan }: CoworkingCalculato
       effectiveHourly,
       isCoworkBetter,
     };
-  }, [monthlyHours]);
+  }, [monthlyHours, activeTiers]);
 
   return (
     <div className="max-w-4xl mx-auto mb-14 bg-stone-900 border border-white/10 rounded-xl p-6 sm:p-8 shadow-xl space-y-6">

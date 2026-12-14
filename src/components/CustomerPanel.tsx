@@ -34,6 +34,12 @@ import { processAndOptimizeImageFile, ImageOptimizationProfile } from "../lib/im
 import { DEFAULT_BRANDING, BrandingSettings, applyFaviconToDocument } from "../lib/branding";
 import { CouponItem, DEFAULT_COUPONS, buildGoogleCalendarUrl } from "../lib/couponsAndCalendar";
 import {
+  CoworkPlan,
+  DEFAULT_COWORK_PLANS,
+  normalizeCoworkPlan,
+  sortCoworkPlans,
+} from "../lib/coworkPlans";
+import {
   ReferralRecord,
   RewardCouponRecord,
   generateRewardCode,
@@ -486,12 +492,21 @@ export default function CustomerPanel({
   const [newSpaceArea, setNewSpaceArea] = useState("90m²");
   const [newSpaceFeatures, setNewSpaceFeatures] = useState("Ciclorama em U, Camarim, Cortinas Blackout, Copa");
 
-  // Admin CMS - Coworking Plans
-  const [plansList, setPlansList] = useState<any[]>([]);
+  // Admin CMS - Coworking Plans (Full CRUD: Create, Edit, Toggle Active/Featured, Delete)
+  const [plansList, setPlansList] = useState<CoworkPlan[]>([]);
+  const [editingPlanId, setEditingPlanId] = useState<string | null>(null);
   const [newPlanName, setNewPlanName] = useState("");
-  const [newPlanPrice, setNewPlanPrice] = useState(400);
-  const [newPlanFeatures, setNewPlanFeatures] = useState("12hrs locação, Desconto em Workshops, Fundo colorido");
+  const [newPlanPrice, setNewPlanPrice] = useState<number>(400);
+  const [newPlanHours, setNewPlanHours] = useState<number>(12);
+  const [newPlanOrder, setNewPlanOrder] = useState<number>(1);
+  const [newPlanFeatured, setNewPlanFeatured] = useState<boolean>(false);
+  const [newPlanBadgeText, setNewPlanBadgeText] = useState<string>("Mais Escolhido");
+  const [newPlanActive, setNewPlanActive] = useState<boolean>(true);
+  const [newPlanFeatures, setNewPlanFeatures] = useState(
+    "12hrs locação\nSegunda a Domingo das 9hrs às 22hrs\n5% em Workshop\nFundo Colorido\nIluminação pra vídeo"
+  );
   const [planSaveMsg, setPlanSaveMsg] = useState("");
+  const [planBusy, setPlanBusy] = useState(false);
 
   // Admin Testimonials List & Moderation
   const [testimonialsList, setTestimonialsList] = useState<any[]>([]);
@@ -767,9 +782,10 @@ export default function CustomerPanel({
 
           // 5. Cowork Plans
           const unsubPlans = onSnapshot(collection(db, "cowork_plans"), (snap) => {
-            const pList: any[] = [];
-            snap.forEach((doc) => pList.push({ id: doc.id, ...doc.data() }));
-            setPlansList(pList);
+            const pList: CoworkPlan[] = [];
+            let idx = 0;
+            snap.forEach((d) => pList.push(normalizeCoworkPlan({ id: d.id, ...d.data() }, idx++)));
+            setPlansList(sortCoworkPlans(pList));
           }, (error) => handleFirestoreError(error, OperationType.GET, "cowork_plans"));
 
           // 6. Hero Settings
@@ -1927,31 +1943,183 @@ export default function CustomerPanel({
     }
   };
 
-  // Admin Save Plan
-  const handleAddPlan = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!newPlanName) return;
-    setPlanSaveMsg("");
-    try {
-      const planId = "plan-" + Date.now();
-      await setDoc(doc(db, "cowork_plans", planId), cleanFirestoreData({
-        id: planId,
-        name: sanitizeText(newPlanName, 100),
-        price: Number(newPlanPrice),
-        features: newPlanFeatures.split(",").map(s => sanitizeText(s, 100)).filter(Boolean)
-      }));
-      setPlanSaveMsg("Plano de Coworking cadastrado com sucesso!");
-      setNewPlanName("");
-    } catch (err) {
-      console.error("Error adding plan:", err);
+  // Admin Cowork Plans Helpers (Seed Defaults, Create, Edit, Toggle Active/Featured, Delete)
+  const effectiveAdminPlans: CoworkPlan[] = plansList.length > 0 ? plansList : DEFAULT_COWORK_PLANS;
+  const isUsingFallbackPlans = plansList.length === 0;
+
+  const seedDefaultPlansToFirestore = async (skipId?: string) => {
+    for (const defPlan of DEFAULT_COWORK_PLANS) {
+      if (skipId && defPlan.id === skipId) continue;
+      await setDoc(doc(db, "cowork_plans", defPlan.id), cleanFirestoreData(defPlan), { merge: true });
     }
   };
 
-  const handleDeletePlan = async (planId: string) => {
+  const handleImportDefaultPlans = async () => {
+    setPlanBusy(true);
+    setPlanSaveMsg("");
     try {
-      await deleteDoc(doc(db, "cowork_plans", planId));
+      await seedDefaultPlansToFirestore();
+      setPlanSaveMsg("✅ Os 3 planos padrão (Standard, Professional e Elite) foram importados e já podem ser editados!");
+      showPanelToast("Planos padrão importados para edição!", "success");
+    } catch (err: any) {
+      console.error("Error importing default plans:", err);
+      setPlanSaveMsg("⚠️ Erro ao importar planos padrão: " + (err?.message || "tente novamente."));
+    } finally {
+      setPlanBusy(false);
+    }
+  };
+
+  const handleStartEditPlan = (plan: CoworkPlan) => {
+    setEditingPlanId(plan.id);
+    setNewPlanName(plan.name);
+    setNewPlanPrice(Number(plan.price || 0));
+    setNewPlanHours(Number(plan.includedHours || 12));
+    setNewPlanOrder(Number(plan.order || 1));
+    setNewPlanFeatured(Boolean(plan.featured));
+    setNewPlanBadgeText(plan.badgeText || "Mais Escolhido");
+    setNewPlanActive(plan.active !== false);
+    setNewPlanFeatures((plan.features || []).join("\n"));
+    setPlanSaveMsg("");
+  };
+
+  const handleCancelEditPlan = () => {
+    setEditingPlanId(null);
+    setNewPlanName("");
+    setNewPlanPrice(400);
+    setNewPlanHours(12);
+    setNewPlanOrder(effectiveAdminPlans.length + 1);
+    setNewPlanFeatured(false);
+    setNewPlanBadgeText("Mais Escolhido");
+    setNewPlanActive(true);
+    setNewPlanFeatures("12hrs locação\nSegunda a Domingo das 9hrs às 22hrs\nDesconto em Workshops\nFundo colorido\nIluminação pra vídeo");
+    setPlanSaveMsg("");
+  };
+
+  const handleSavePlan = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newPlanName.trim()) return;
+    setPlanBusy(true);
+    setPlanSaveMsg("");
+    try {
+      const parsedFeatures = newPlanFeatures
+        .split(/\r?\n|,/)
+        .map((s) => sanitizeText(s, 140))
+        .filter(Boolean);
+
+      const isEditing = Boolean(editingPlanId);
+      const planId = editingPlanId || "plan-" + Date.now();
+
+      // If Firestore was empty, seed the other default plans so they don't disappear when saving the first edit/addition
+      if (isUsingFallbackPlans) {
+        await seedDefaultPlansToFirestore(isEditing ? planId : undefined);
+      }
+
+      const planPayload: CoworkPlan = {
+        id: planId,
+        name: sanitizeText(newPlanName, 100),
+        price: Math.max(0, Number(newPlanPrice) || 0),
+        includedHours: Math.max(1, Number(newPlanHours) || 12),
+        order: Math.max(1, Number(newPlanOrder) || 1),
+        featured: Boolean(newPlanFeatured),
+        badgeText: newPlanFeatured ? sanitizeText(newPlanBadgeText || "Mais Escolhido", 40) : "",
+        active: Boolean(newPlanActive),
+        features: parsedFeatures,
+      };
+
+      await setDoc(doc(db, "cowork_plans", planId), cleanFirestoreData(planPayload), { merge: true });
+      const msg = isEditing
+        ? `✅ Plano "${planPayload.name}" atualizado com sucesso no site!`
+        : `✅ Novo plano "${planPayload.name}" criado e publicado no site!`;
+      setPlanSaveMsg(msg);
+      showPanelToast(msg, "success");
+      setEditingPlanId(null);
+      setNewPlanName("");
+      setNewPlanPrice(400);
+      setNewPlanHours(12);
+      setNewPlanOrder(effectiveAdminPlans.length + (isEditing ? 1 : 2));
+      setNewPlanFeatured(false);
+      setNewPlanBadgeText("Mais Escolhido");
+      setNewPlanActive(true);
+      setNewPlanFeatures("12hrs locação\nSegunda a Domingo das 9hrs às 22hrs\nDesconto em Workshops\nFundo colorido\nIluminação pra vídeo");
+    } catch (err: any) {
+      console.error("Error saving plan:", err);
+      setPlanSaveMsg("⚠️ Erro ao salvar plano: " + (err?.message || "verifique suas permissões."));
+    } finally {
+      setPlanBusy(false);
+    }
+  };
+
+  const handleTogglePlanActive = async (plan: CoworkPlan) => {
+    setPlanBusy(true);
+    try {
+      if (isUsingFallbackPlans) {
+        await seedDefaultPlansToFirestore();
+      }
+      const nextActive = plan.active === false;
+      await setDoc(
+        doc(db, "cowork_plans", plan.id),
+        cleanFirestoreData({ ...plan, active: nextActive }),
+        { merge: true }
+      );
+      showPanelToast(
+        nextActive ? `Plano "${plan.name}" ativado no site!` : `Plano "${plan.name}" pausado (oculto no site).`,
+        "success"
+      );
+    } catch (err) {
+      console.error("Error toggling plan active:", err);
+    } finally {
+      setPlanBusy(false);
+    }
+  };
+
+  const handleTogglePlanFeatured = async (plan: CoworkPlan) => {
+    setPlanBusy(true);
+    try {
+      if (isUsingFallbackPlans) {
+        await seedDefaultPlansToFirestore();
+      }
+      const nextFeatured = !plan.featured;
+      await setDoc(
+        doc(db, "cowork_plans", plan.id),
+        cleanFirestoreData({
+          ...plan,
+          featured: nextFeatured,
+          badgeText: nextFeatured ? plan.badgeText || "Mais Escolhido" : "",
+        }),
+        { merge: true }
+      );
+      showPanelToast(
+        nextFeatured ? `"${plan.name}" marcado como Destaque!` : `Destaque removido de "${plan.name}".`,
+        "success"
+      );
+    } catch (err) {
+      console.error("Error toggling plan featured:", err);
+    } finally {
+      setPlanBusy(false);
+    }
+  };
+
+  const handleDeletePlan = async (plan: CoworkPlan) => {
+    const confirmed = window.confirm(
+      `Tem certeza que deseja excluir o plano "${plan.name}" (R$ ${plan.price}/mês)?\n\nEle será removido imediatamente do site e da calculadora.`
+    );
+    if (!confirmed) return;
+    setPlanBusy(true);
+    try {
+      if (isUsingFallbackPlans) {
+        // Persist all OTHER default plans so deleting one default plan actually removes only that one
+        await seedDefaultPlansToFirestore(plan.id);
+      } else {
+        await deleteDoc(doc(db, "cowork_plans", plan.id));
+      }
+      if (editingPlanId === plan.id) {
+        handleCancelEditPlan();
+      }
+      showPanelToast(`Plano "${plan.name}" excluído.`, "info");
     } catch (err) {
       console.error("Error deleting plan:", err);
+    } finally {
+      setPlanBusy(false);
     }
   };
 
@@ -6694,36 +6862,339 @@ export default function CustomerPanel({
                       </div>
                     )}
 
-                    {/* ADMIN: COWOKING PLANS CMS */}
+                    {/* ADMIN: COWORKING PLANS CMS (FULL CRUD) */}
                     {activeTab === "admin-plans" && (
                       <div className="space-y-6">
-                        <div className="bg-stone-900 border border-white/10 p-6 rounded space-y-4">
-                          <h5 className="font-display font-bold text-xs uppercase tracking-widest text-[#d93838]">Gestão dos Planos de Coworking</h5>
-                          {planSaveMsg && <div className="text-emerald-400 font-mono text-xs">{planSaveMsg}</div>}
-                          
-                          <form onSubmit={handleAddPlan} className="space-y-3 text-xs">
-                            <input type="text" required value={newPlanName} onChange={(e) => setNewPlanName(e.target.value)} placeholder="Nome do Plano (ex: Standard, Master)" className="w-full bg-stone-950 border border-white/10 p-2.5 rounded text-white" />
-                            <input type="number" required value={newPlanPrice} onChange={(e) => setNewPlanPrice(Number(e.target.value))} placeholder="Valor Mensal (R$)" className="w-full bg-stone-950 border border-white/10 p-2.5 rounded text-white" />
-                            <input type="text" value={newPlanFeatures} onChange={(e) => setNewPlanFeatures(e.target.value)} placeholder="Benefícios inclusos separados por vírgula" className="w-full bg-stone-950 border border-white/10 p-2.5 rounded text-white" />
-                            <button type="submit" className="bg-brand-red text-white font-mono text-xs uppercase px-5 py-2.5 rounded font-bold">Salvar Plano</button>
-                          </form>
+                        {/* Header & Active Summary */}
+                        <div className="bg-stone-900 border border-white/10 p-5 sm:p-6 rounded-xl space-y-4">
+                          <div className="flex flex-wrap items-center justify-between gap-3">
+                            <div>
+                              <h5 className="font-display font-bold text-sm uppercase tracking-widest text-[#d93838] flex items-center gap-2">
+                                <CreditCard size={16} /> Painel de Controle — Planos Coworking
+                              </h5>
+                              <p className="text-xs text-zinc-400 mt-1">
+                                Edite os planos ativos, altere valores, horas inclusas, benefícios, destaque ou crie/exclua planos. Tudo atualiza o site e a calculadora em tempo real.
+                              </p>
+                            </div>
+                            {isUsingFallbackPlans && (
+                              <button
+                                type="button"
+                                disabled={planBusy}
+                                onClick={handleImportDefaultPlans}
+                                className="px-3.5 py-2 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-300 font-mono text-[11px] font-bold uppercase tracking-wider transition-all cursor-pointer disabled:opacity-50"
+                              >
+                                Importar Planos Padrão p/ Banco
+                              </button>
+                            )}
+                          </div>
+
+                          {isUsingFallbackPlans && (
+                            <div className="p-3 rounded-lg bg-amber-950/30 border border-amber-500/25 text-[11px] text-amber-200/90">
+                              Os 3 planos padrão (<strong>Standard</strong>, <strong>Professional</strong> e <strong>Elite</strong>) estão ativos no site. Clique em <strong>Editar</strong> em qualquer plano abaixo para personalizá-lo — o banco será sincronizado automaticamente.
+                            </div>
+                          )}
+
+                          {/* Active Plans List */}
+                          <div className="space-y-3 pt-1">
+                            <div className="flex items-center justify-between">
+                              <h6 className="font-mono text-[10px] text-zinc-400 uppercase font-bold tracking-wider">
+                                Planos Cadastrados ({effectiveAdminPlans.length}) •{" "}
+                                {effectiveAdminPlans.filter((p) => p.active !== false).length} ativos no site
+                              </h6>
+                              {editingPlanId && (
+                                <button
+                                  type="button"
+                                  onClick={handleCancelEditPlan}
+                                  className="text-[11px] font-mono text-emerald-400 hover:text-emerald-300 underline cursor-pointer"
+                                >
+                                  + Criar Novo Plano
+                                </button>
+                              )}
+                            </div>
+
+                            <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+                              {effectiveAdminPlans.map((p) => {
+                                const isBeingEdited = editingPlanId === p.id;
+                                const isActive = p.active !== false;
+                                return (
+                                  <div
+                                    key={p.id}
+                                    className={cn(
+                                      "rounded-xl p-4 border flex flex-col justify-between gap-4 transition-all",
+                                      isBeingEdited
+                                        ? "bg-stone-950 border-brand-red ring-1 ring-brand-red/40"
+                                        : isActive
+                                        ? "bg-stone-950/90 border-white/10"
+                                        : "bg-stone-950/40 border-white/5 opacity-70"
+                                    )}
+                                  >
+                                    <div className="space-y-3">
+                                      <div className="flex items-start justify-between gap-2">
+                                        <div className="min-w-0">
+                                          <div className="flex flex-wrap items-center gap-1.5">
+                                            <span className="font-mono text-[10px] text-zinc-500">#{p.order ?? 1}</span>
+                                            <strong className="text-white font-display text-sm uppercase tracking-wider truncate">
+                                              {p.name}
+                                            </strong>
+                                          </div>
+                                          <div className="flex items-baseline gap-1 mt-1 font-mono tabular-nums">
+                                            <span className="text-xl font-extrabold text-white">R$ {p.price}</span>
+                                            <span className="text-[10px] text-zinc-400">/mês</span>
+                                            <span className="text-[10px] text-emerald-400 ml-1.5">• {p.includedHours}h inclusas</span>
+                                          </div>
+                                        </div>
+                                        <div className="flex flex-col items-end gap-1 shrink-0">
+                                          <span
+                                            className={cn(
+                                              "px-2 py-0.5 rounded-full font-mono text-[9px] uppercase font-bold border",
+                                              isActive
+                                                ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/30"
+                                                : "bg-zinc-800 text-zinc-400 border-white/10"
+                                            )}
+                                          >
+                                            {isActive ? "Ativo" : "Pausado"}
+                                          </span>
+                                          {p.featured && (
+                                            <span className="px-2 py-0.5 rounded-full bg-brand-red/20 text-red-300 border border-brand-red/40 font-mono text-[9px] uppercase font-bold">
+                                              ★ {p.badgeText || "Destaque"}
+                                            </span>
+                                          )}
+                                        </div>
+                                      </div>
+
+                                      <ul className="space-y-1 text-[11px] text-zinc-400 border-t border-white/5 pt-2.5">
+                                        {(p.features || []).slice(0, 6).map((feat, idx) => (
+                                          <li key={idx} className="flex items-start gap-1.5">
+                                            <Check size={12} className="text-brand-red shrink-0 mt-0.5" />
+                                            <span className="leading-snug">{feat}</span>
+                                          </li>
+                                        ))}
+                                      </ul>
+                                    </div>
+
+                                    <div className="grid grid-cols-2 gap-2 pt-2 border-t border-white/10">
+                                      <button
+                                        type="button"
+                                        disabled={planBusy}
+                                        onClick={() => handleStartEditPlan(p)}
+                                        className="flex items-center justify-center gap-1.5 px-2.5 py-2 rounded-lg bg-white/10 hover:bg-white/20 text-white font-mono text-[10px] uppercase font-bold transition-all cursor-pointer"
+                                      >
+                                        <Edit3 size={12} /> Editar
+                                      </button>
+                                      <button
+                                        type="button"
+                                        disabled={planBusy}
+                                        onClick={() => handleTogglePlanActive(p)}
+                                        className={cn(
+                                          "flex items-center justify-center gap-1.5 px-2.5 py-2 rounded-lg border font-mono text-[10px] uppercase font-bold transition-all cursor-pointer",
+                                          isActive
+                                            ? "bg-amber-500/10 hover:bg-amber-500/20 border-amber-500/30 text-amber-300"
+                                            : "bg-emerald-500/10 hover:bg-emerald-500/20 border-emerald-500/30 text-emerald-300"
+                                        )}
+                                      >
+                                        <Power size={12} /> {isActive ? "Pausar" : "Ativar"}
+                                      </button>
+                                      <button
+                                        type="button"
+                                        disabled={planBusy}
+                                        onClick={() => handleTogglePlanFeatured(p)}
+                                        className={cn(
+                                          "flex items-center justify-center gap-1.5 px-2.5 py-2 rounded-lg border font-mono text-[10px] uppercase font-bold transition-all cursor-pointer",
+                                          p.featured
+                                            ? "bg-brand-red/20 border-brand-red/40 text-red-200"
+                                            : "bg-stone-900 hover:bg-stone-800 border-white/10 text-zinc-300"
+                                        )}
+                                      >
+                                        <Star size={12} /> {p.featured ? "Remover ★" : "Destacar"}
+                                      </button>
+                                      <button
+                                        type="button"
+                                        disabled={planBusy}
+                                        onClick={() => handleDeletePlan(p)}
+                                        className="flex items-center justify-center gap-1.5 px-2.5 py-2 rounded-lg bg-red-950/60 hover:bg-red-900/70 border border-red-500/30 text-red-300 font-mono text-[10px] uppercase font-bold transition-all cursor-pointer"
+                                      >
+                                        <Trash2 size={12} /> Excluir
+                                      </button>
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          </div>
                         </div>
 
-                        <div className="bg-stone-900 border border-white/10 p-4 rounded space-y-3">
-                          <h6 className="font-mono text-[10px] text-zinc-400 uppercase font-bold">Planos Cadastrados:</h6>
-                          <div className="space-y-2">
-                            {plansList.map((p) => (
-                              <div key={p.id} className="bg-stone-950 p-3 rounded border border-white/5 flex items-center justify-between text-xs">
-                                <div>
-                                  <strong className="text-white block">{p.name}</strong>
-                                  <span className="text-[10px] text-zinc-500 font-mono block">R$ {p.price}/mês</span>
-                                </div>
-                                <button onClick={() => handleDeletePlan(p.id)} className="text-red-400 hover:text-red-300 p-1">
-                                  <Trash2 size={16} />
-                                </button>
-                              </div>
-                            ))}
+                        {/* Create / Edit Plan Form */}
+                        <div className="bg-stone-900 border border-white/10 p-5 sm:p-6 rounded-xl space-y-4">
+                          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 pb-3">
+                            <h5 className="font-display font-bold text-xs uppercase tracking-widest text-white flex items-center gap-2">
+                              {editingPlanId ? (
+                                <>
+                                  <Edit3 size={14} className="text-amber-400" /> Editando Plano:{" "}
+                                  <span className="text-amber-300">{newPlanName}</span>
+                                </>
+                              ) : (
+                                <>
+                                  <Plus size={14} className="text-emerald-400" /> Incluir Novo Plano de Coworking
+                                </>
+                              )}
+                            </h5>
+                            {editingPlanId && (
+                              <button
+                                type="button"
+                                onClick={handleCancelEditPlan}
+                                className="px-3 py-1 rounded bg-stone-950 border border-white/15 text-zinc-300 hover:text-white font-mono text-[10px] uppercase cursor-pointer"
+                              >
+                                Cancelar Edição
+                              </button>
+                            )}
                           </div>
+
+                          {planSaveMsg && (
+                            <div className="p-3 rounded-lg bg-emerald-950/40 border border-emerald-500/30 text-emerald-300 font-mono text-xs">
+                              {planSaveMsg}
+                            </div>
+                          )}
+
+                          <form onSubmit={handleSavePlan} className="space-y-4 text-xs">
+                            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                              <div className="space-y-1">
+                                <label className="font-mono text-[10px] uppercase text-zinc-400 block">
+                                  Nome do Plano *
+                                </label>
+                                <input
+                                  type="text"
+                                  required
+                                  value={newPlanName}
+                                  onChange={(e) => setNewPlanName(e.target.value)}
+                                  placeholder="Ex: Standard, Master, Creator"
+                                  className="w-full bg-stone-950 border border-white/10 p-2.5 rounded-lg text-white focus:border-brand-red outline-none"
+                                />
+                              </div>
+
+                              <div className="space-y-1">
+                                <label className="font-mono text-[10px] uppercase text-zinc-400 block">
+                                  Valor Mensal (R$) *
+                                </label>
+                                <input
+                                  type="number"
+                                  min={0}
+                                  step={1}
+                                  required
+                                  value={newPlanPrice}
+                                  onChange={(e) => setNewPlanPrice(Number(e.target.value))}
+                                  placeholder="400"
+                                  className="w-full bg-stone-950 border border-white/10 p-2.5 rounded-lg text-white font-mono focus:border-brand-red outline-none"
+                                />
+                              </div>
+
+                              <div className="space-y-1">
+                                <label className="font-mono text-[10px] uppercase text-zinc-400 block">
+                                  Horas Inclusas / mês *
+                                </label>
+                                <input
+                                  type="number"
+                                  min={1}
+                                  max={200}
+                                  required
+                                  value={newPlanHours}
+                                  onChange={(e) => setNewPlanHours(Number(e.target.value))}
+                                  placeholder="12"
+                                  className="w-full bg-stone-950 border border-white/10 p-2.5 rounded-lg text-white font-mono focus:border-brand-red outline-none"
+                                />
+                              </div>
+
+                              <div className="space-y-1">
+                                <label className="font-mono text-[10px] uppercase text-zinc-400 block">
+                                  Ordem no Site
+                                </label>
+                                <input
+                                  type="number"
+                                  min={1}
+                                  max={99}
+                                  value={newPlanOrder}
+                                  onChange={(e) => setNewPlanOrder(Number(e.target.value))}
+                                  placeholder="1"
+                                  className="w-full bg-stone-950 border border-white/10 p-2.5 rounded-lg text-white font-mono focus:border-brand-red outline-none"
+                                />
+                              </div>
+                            </div>
+
+                            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end">
+                              <label className="flex items-center gap-2.5 p-2.5 rounded-lg bg-stone-950 border border-white/10 cursor-pointer">
+                                <input
+                                  type="checkbox"
+                                  checked={newPlanActive}
+                                  onChange={(e) => setNewPlanActive(e.target.checked)}
+                                  className="accent-emerald-500 w-4 h-4"
+                                />
+                                <span className="text-zinc-200 font-mono text-[11px]">
+                                  Visível no site (Ativo)
+                                </span>
+                              </label>
+
+                              <label className="flex items-center gap-2.5 p-2.5 rounded-lg bg-stone-950 border border-white/10 cursor-pointer">
+                                <input
+                                  type="checkbox"
+                                  checked={newPlanFeatured}
+                                  onChange={(e) => setNewPlanFeatured(e.target.checked)}
+                                  className="accent-brand-red w-4 h-4"
+                                />
+                                <span className="text-zinc-200 font-mono text-[11px]">
+                                  Destacar plano (Selo ★)
+                                </span>
+                              </label>
+
+                              <div className="space-y-1">
+                                <label className="font-mono text-[10px] uppercase text-zinc-400 block">
+                                  Texto do Selo de Destaque
+                                </label>
+                                <input
+                                  type="text"
+                                  disabled={!newPlanFeatured}
+                                  value={newPlanBadgeText}
+                                  onChange={(e) => setNewPlanBadgeText(e.target.value)}
+                                  placeholder="Mais Escolhido"
+                                  className="w-full bg-stone-950 border border-white/10 p-2.5 rounded-lg text-white disabled:opacity-40 focus:border-brand-red outline-none"
+                                />
+                              </div>
+                            </div>
+
+                            <div className="space-y-1">
+                              <label className="font-mono text-[10px] uppercase text-zinc-400 block">
+                                Benefícios Inclusos (um por linha)
+                              </label>
+                              <textarea
+                                rows={5}
+                                value={newPlanFeatures}
+                                onChange={(e) => setNewPlanFeatures(e.target.value)}
+                                placeholder={"12hrs locação\nSegunda a Domingo das 9hrs às 22hrs\n5% em Workshop\nFundo Colorido\nIluminação pra vídeo"}
+                                className="w-full bg-stone-950 border border-white/10 p-3 rounded-lg text-white font-sans leading-relaxed focus:border-brand-red outline-none"
+                              />
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-3">
+                              <button
+                                type="submit"
+                                disabled={planBusy}
+                                className="bg-brand-red hover:bg-red-700 text-white font-mono text-xs uppercase tracking-wider px-6 py-2.5 rounded-lg font-bold transition-all cursor-pointer disabled:opacity-50"
+                              >
+                                {planBusy
+                                  ? "Salvando..."
+                                  : editingPlanId
+                                  ? "Salvar Alterações do Plano"
+                                  : "Incluir Novo Plano"}
+                              </button>
+                              {editingPlanId && (
+                                <button
+                                  type="button"
+                                  onClick={handleCancelEditPlan}
+                                  className="px-4 py-2.5 rounded-lg border border-white/15 text-zinc-300 hover:text-white font-mono text-xs uppercase cursor-pointer"
+                                >
+                                  Cancelar
+                                </button>
+                              )}
+                            </div>
+                          </form>
                         </div>
                       </div>
                     )}

@@ -7,48 +7,15 @@ import React, { useState, useEffect } from "react";
 import { X, CreditCard, RefreshCw, Check, Sparkles } from "lucide-react";
 import { db, collection, onSnapshot } from "../lib/firebase";
 import CoworkingCalculator from "./CoworkingCalculator";
-
-const DEFAULT_PLANS = [
-  {
-    id: "standard",
-    name: "Standard",
-    price: 400,
-    features: [
-      "12hrs locação",
-      "Segunda a Domingo das 9hrs às 22hrs",
-      "5% em Workshop",
-      "Fundo Colorido",
-      "Iluminação pra vídeo",
-    ],
-  },
-  {
-    id: "professional",
-    name: "Professional",
-    price: 600,
-    features: [
-      "18 hrs locação",
-      "20 hrs uso de escritório (Horário comercial)",
-      "10% em Workshop",
-      "Fundo Colorido",
-      "Iluminação pra vídeo",
-    ],
-  },
-  {
-    id: "elite",
-    name: "Elite",
-    price: 800,
-    features: [
-      "22 Hrs. Locação",
-      "36hrs escritório (horário comercial)",
-      "20% em Workshops",
-      "Fundo colorido",
-      "Iluminação pra vídeo",
-    ],
-  },
-];
+import {
+  CoworkPlan,
+  DEFAULT_COWORK_PLANS,
+  normalizeCoworkPlan,
+  sortCoworkPlans,
+} from "../lib/coworkPlans";
 
 export default function Pricing() {
-  const [plans, setPlans] = useState(DEFAULT_PLANS);
+  const [plans, setPlans] = useState<CoworkPlan[]>(DEFAULT_COWORK_PLANS);
   const [selectedPlan, setSelectedPlan] = useState<{ id: string; name: string; price: number } | null>(null);
   const [cycle, setCycle] = useState<"3" | "6">("3");
   const [name, setName] = useState("");
@@ -59,9 +26,15 @@ export default function Pricing() {
   useEffect(() => {
     const unsub = onSnapshot(collection(db, "cowork_plans"), (snap) => {
       if (!snap.empty) {
-        const list: any[] = [];
-        snap.forEach((d) => list.push({ id: d.id, ...d.data() }));
-        if (list.length > 0) setPlans(list);
+        const list: CoworkPlan[] = [];
+        let idx = 0;
+        snap.forEach((d) => {
+          list.push(normalizeCoworkPlan({ id: d.id, ...d.data() }, idx++));
+        });
+        const visible = sortCoworkPlans(list).filter((p) => p.active !== false);
+        setPlans(visible.length > 0 ? visible : DEFAULT_COWORK_PLANS);
+      } else {
+        setPlans(DEFAULT_COWORK_PLANS);
       }
     });
     return () => unsub();
@@ -147,12 +120,22 @@ export default function Pricing() {
         </div>
 
         {/* Interactive Avulso vs. Coworking Savings Calculator */}
-        <CoworkingCalculator onSelectPlan={(plan) => setSelectedPlan(plan)} />
+        <CoworkingCalculator plans={plans} onSelectPlan={(plan) => setSelectedPlan(plan)} />
 
         {/* Cards Grid */}
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-7">
+        <div
+          className={[
+            "grid grid-cols-1 gap-7",
+            plans.length === 1
+              ? "md:grid-cols-1 max-w-md mx-auto"
+              : plans.length === 2
+              ? "md:grid-cols-2 max-w-4xl mx-auto"
+              : "md:grid-cols-3",
+          ].join(" ")}
+        >
           {plans.map((p, idx) => {
-            const isPopular = p.id === "professional" || idx === 1;
+            const hasExplicitFeatured = plans.some((item) => item.featured);
+            const isPopular = hasExplicitFeatured ? Boolean(p.featured) : p.id === "professional" || idx === 1;
             return (
               <div
                 key={p.id}
@@ -165,9 +148,9 @@ export default function Pricing() {
                 ].join(" ")}
               >
                 {isPopular && (
-                  <div className="absolute -top-3.5 left-1/2 -translate-x-1/2 bg-brand-red text-white text-[10px] font-mono font-bold uppercase tracking-widest px-3.5 py-1 rounded-full inline-flex items-center gap-1 shadow-md">
+                  <div className="absolute -top-3.5 left-1/2 -translate-x-1/2 bg-brand-red text-white text-[10px] font-mono font-bold uppercase tracking-widest px-3.5 py-1 rounded-full inline-flex items-center gap-1 shadow-md whitespace-nowrap">
                     <Sparkles size={11} strokeWidth={1.75} aria-hidden="true" />
-                    Mais Escolhido
+                    {p.badgeText || "Mais Escolhido"}
                   </div>
                 )}
 
