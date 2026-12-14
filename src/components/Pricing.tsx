@@ -6,6 +6,7 @@
 import React, { useState, useEffect } from "react";
 import { X, CreditCard, RefreshCw, Check, Sparkles } from "lucide-react";
 import { db, collection, onSnapshot } from "../lib/firebase";
+import CoworkingCalculator from "./CoworkingCalculator";
 
 const DEFAULT_PLANS = [
   {
@@ -144,6 +145,9 @@ export default function Pricing() {
             as horas não são cumulativas.
           </p>
         </div>
+
+        {/* Interactive Avulso vs. Coworking Savings Calculator */}
+        <CoworkingCalculator onSelectPlan={(plan) => setSelectedPlan(plan)} />
 
         {/* Cards Grid */}
         <div className="grid grid-cols-1 md:grid-cols-3 gap-7">

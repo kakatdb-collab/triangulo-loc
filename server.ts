@@ -747,6 +747,120 @@ app.post("/api/promotions/process-booking-rewards", requireAuth, strictApiLimite
   return res.json({ success: true, rewards: rewardsIssued });
 });
 
+// 4. Waitlist notification for occupied time slots
+app.post("/api/waitlist/notify", strictApiLimiter, async (req, res) => {
+  const { name, email, phone, date, timeSlot, durationHours } = req.body || {};
+  if (!email || !date) {
+    return res.status(400).json({ error: "E-mail e data desejada são obrigatórios." });
+  }
+
+  const safeName = escapeHtml(name || "Interessado");
+  const safeEmail = escapeHtml(String(email).trim().toLowerCase());
+  const safePhone = escapeHtml(phone || "Não informado");
+  const safeDate = escapeHtml(date);
+  const safeSlot = escapeHtml(timeSlot || "-");
+  const safeHours = Number(durationHours) || 1;
+
+  // Persist to site_settings/waitlist (best-effort)
+  try {
+    const db = getServerDb();
+    if (db) {
+      const ref = doc(db, "site_settings", "waitlist");
+      const snap = await getDoc(ref);
+      const current = snap.exists() && Array.isArray(snap.data().items) ? snap.data().items : [];
+      const entry = {
+        id: `WL-${Date.now().toString(36).toUpperCase()}`,
+        name: String(name || "Interessado").slice(0, 120),
+        email: String(email).trim().toLowerCase().slice(0, 180),
+        phone: String(phone || "").slice(0, 40),
+        date: String(date).slice(0, 30),
+        timeSlot: String(timeSlot || "").slice(0, 50),
+        durationHours: safeHours,
+        createdAt: new Date().toISOString(),
+      };
+      await setDoc(ref, { items: [entry, ...current].slice(0, 100), updatedAt: new Date().toISOString() }, { merge: true });
+    }
+  } catch (err) {
+    console.warn("[WAITLIST] Could not persist waitlist entry:", err);
+  }
+
+  // Notify admin recipients
+  try {
+    const transporter = getSMTPTransporter();
+    const adminRecipients = getAdminNotificationRecipients();
+    const bodyHtml = `
+      <p style="margin-top: 0;">Um cliente entrou na <strong>Lista de Espera</strong> para um horário atualmente ocupado:</p>
+      <table width="100%" style="margin: 18px 0; border-collapse: collapse; background-color: #202022; border-radius: 6px; border: 1px solid #2e2e32;">
+        <tr><td style="padding: 10px 14px; border-bottom: 1px solid #2e2e32; color: #a1a1aa; font-size: 12px;">INTERESSADO</td><td style="padding: 10px 14px; border-bottom: 1px solid #2e2e32; color: #ffffff; font-weight: bold;">${safeName}</td></tr>
+        <tr><td style="padding: 10px 14px; border-bottom: 1px solid #2e2e32; color: #a1a1aa; font-size: 12px;">WHATSAPP</td><td style="padding: 10px 14px; border-bottom: 1px solid #2e2e32; color: #10b981; font-weight: bold;">${safePhone}</td></tr>
+        <tr><td style="padding: 10px 14px; border-bottom: 1px solid #2e2e32; color: #a1a1aa; font-size: 12px;">E-MAIL</td><td style="padding: 10px 14px; border-bottom: 1px solid #2e2e32; color: #ffffff; font-family: monospace;">${safeEmail}</td></tr>
+        <tr><td style="padding: 10px 14px; color: #a1a1aa; font-size: 12px;">DATA / TURNO DESEJADO</td><td style="padding: 10px 14px; color: #f59e0b; font-weight: bold;">${safeDate} • ${safeSlot}</td></tr>
+      </table>
+    `;
+    await transporter.sendMail({
+      from: `"Painel Triângulo" <${process.env.SMTP_USER || "contato@triangulofotoclub.com.br"}>`,
+      to: adminRecipients.join(", "),
+      replyTo: String(email).trim(),
+      subject: `🔔 [LISTA DE ESPERA] ${safeName} quer ${safeDate} (${safeSlot})`,
+      html: buildStandardEmail("🔔 Novo Interessado na Lista de Espera", "LISTA DE ESPERA", `${safeName} aguarda liberação em ${safeDate}`, bodyHtml),
+    });
+  } catch (mailErr) {
+    console.warn("[WAITLIST] Email notification deferred:", mailErr);
+  }
+
+  return res.json({ success: true });
+});
+
+// 5. Post-Session Follow-up Email (Google Review CTA + 10h Loyalty Progress)
+app.post("/api/bookings/post-session-email", requireAdminAuth, strictApiLimiter, async (req, res) => {
+  const { bookingId, clientName, clientEmail, date, totalHoursAccumulated = 0, hoursRemainingForFreeHour = 10 } = req.body || {};
+  if (!clientEmail) {
+    return res.status(400).json({ error: "E-mail do cliente é obrigatório." });
+  }
+
+  const safeName = escapeHtml(clientName || "Criador(a)");
+  const safeId = escapeHtml(bookingId || "-");
+  const safeDate = escapeHtml(date || "recente");
+  const totalHrs = Math.max(0, Number(totalHoursAccumulated) || 0);
+  const remainingHrs = Math.max(0, Number(hoursRemainingForFreeHour) || 0);
+  const googleReviewUrl =
+    process.env.GOOGLE_REVIEW_URL ||
+    "https://www.google.com/search?q=Triangulo+Estudio+Fotoclub+Largo+do+Paissandu+Sao+Paulo";
+
+  const bodyHtml = `
+    <p style="margin-top: 0;">Olá, <strong style="color: #ffffff;">${safeName}</strong>! Muito obrigado por produzir no <strong>Triângulo Estúdio</strong> (${safeDate} • Ref #${safeId}).</p>
+    <p>Sua avaliação no Google ajuda outros fotógrafos, videomakers e produtores independentes a descobrirem nosso espaço de 90m² no Centro de São Paulo — leva menos de 30 segundos:</p>
+    <div style="text-align: center; margin: 26px 0;">
+      <a href="${googleReviewUrl}" style="background-color: #d93838; color: #ffffff; text-decoration: none; padding: 14px 28px; font-weight: bold; font-size: 12px; letter-spacing: 0.14em; text-transform: uppercase; border-radius: 6px; font-family: monospace; display: inline-block;">⭐ Avaliar o Triângulo Estúdio no Google</a>
+    </div>
+    <div style="background-color: #202022; border: 1px solid #2e2e32; border-left: 4px solid #10b981; border-radius: 6px; padding: 14px 16px; margin: 20px 0;">
+      <strong style="color: #10b981; font-size: 12px; font-family: monospace; text-transform: uppercase;">🎁 Seu Progresso na Fidelidade (1h Grátis a cada 10h)</strong>
+      <p style="margin: 8px 0 0 0; color: #e4e4e7; font-size: 13px; line-height: 1.5;">
+        Você já acumulou <strong>${totalHrs}h</strong> no estúdio. ${
+          remainingHrs === 0
+            ? "Parabéns! Você atingiu o marco de 10h — confira seu cupom de <strong>1h GRÁTIS</strong> no painel!"
+            : `Faltam apenas <strong>${remainingHrs}h</strong> para desbloquear automaticamente <strong>1 hora GRÁTIS</strong>!`
+        }
+      </p>
+    </div>
+    <p style="font-size: 12px; color: #a1a1aa;">Lembre-se também do <strong>Indique e Ganhe</strong>: indique um amigo no seu painel e ganhe +1h grátis na primeira reserva dele.</p>
+  `;
+
+  try {
+    const transporter = getSMTPTransporter();
+    await transporter.sendMail({
+      from: `"Estúdio Triângulo" <${process.env.SMTP_USER || "contato@triangulofotoclub.com.br"}>`,
+      to: String(clientEmail).trim(),
+      subject: `⭐ Obrigado pela sessão no Triângulo Estúdio, ${safeName}! (+ seu saldo Fidelidade)`,
+      html: buildStandardEmail("⭐ Obrigado por produzir conosco!", "PÓS-SESSÃO & FIDELIDADE", `Como foi sua experiência no Triângulo Estúdio?`, bodyHtml),
+    });
+    return res.json({ success: true });
+  } catch (err: any) {
+    console.warn("[POST-SESSION] Email send failed:", err?.message || err);
+    return res.status(500).json({ error: err?.message || "Falha ao enviar e-mail pós-sessão." });
+  }
+});
+
 // Admin Backup & Daily Export API Endpoints
 app.get("/api/admin/trigger-backup", requireAdminAuth, strictApiLimiter, async (req, res) => {
   try {

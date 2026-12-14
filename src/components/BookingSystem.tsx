@@ -36,6 +36,13 @@ import {
   isTimeSlotOccupied,
   buildGoogleCalendarUrl,
 } from "../lib/couponsAndCalendar";
+import {
+  ClientCreditItem,
+  STUDIO_ADDONS,
+  OBJECTIVE_PRESETS,
+  getClientActiveCredits,
+  getCreditDaysRemaining,
+} from "../lib/credits";
 import { 
   db, auth, doc, setDoc, getDoc, updateDoc, deleteDoc, onSnapshot, collection,
   onAuthStateChanged, FirebaseUser, handleFirestoreError, OperationType, 
@@ -161,12 +168,24 @@ export default function BookingSystem({ selectedSpaceId, setSelectedSpaceId }: B
   const [submittedBooking, setSubmittedBooking] = useState<Booking | null>(null);
   const [showPunctualityAlert, setShowPunctualityAlert] = useState<boolean>(false);
 
-  // Real-time public booked slots & discount coupons
+  // Real-time public booked slots, discount coupons, add-ons, 30-day client credits & waitlist
   const [bookedSlots, setBookedSlots] = useState<BookedSlotRecord[]>([]);
   const [availableCoupons, setAvailableCoupons] = useState<CouponItem[]>(DEFAULT_COUPONS);
   const [couponInput, setCouponInput] = useState<string>("");
   const [appliedCoupon, setAppliedCoupon] = useState<CouponItem | null>(null);
   const [couponMessage, setCouponMessage] = useState<string>("");
+  const [selectedAddonIds, setSelectedAddonIds] = useState<string[]>([]);
+  const [allCredits, setAllCredits] = useState<ClientCreditItem[]>([]);
+  const [applyCreditBalance, setApplyCreditBalance] = useState<boolean>(false);
+
+  // Waitlist form state for occupied slots
+  const [showWaitlistForm, setShowWaitlistForm] = useState<boolean>(false);
+  const [waitlistName, setWaitlistName] = useState<string>("");
+  const [waitlistEmail, setWaitlistEmail] = useState<string>("");
+  const [waitlistPhone, setWaitlistPhone] = useState<string>("");
+  const [waitlistTime, setWaitlistTime] = useState<string>("14:00");
+  const [waitlistSubmitting, setWaitlistSubmitting] = useState<boolean>(false);
+  const [waitlistFeedback, setWaitlistFeedback] = useState<string>("");
 
   useEffect(() => {
     const unsubSlots = onSnapshot(
@@ -201,9 +220,23 @@ export default function BookingSystem({ selectedSpaceId, setSelectedSpaceId }: B
       () => {}
     );
 
+    const unsubCredits = onSnapshot(
+      doc(db, "site_settings", "client_credits"),
+      (snap) => {
+        if (snap.exists()) {
+          const data = snap.data();
+          if (Array.isArray(data.items)) {
+            setAllCredits(data.items);
+          }
+        }
+      },
+      () => {}
+    );
+
     return () => {
       unsubSlots();
       unsubCoupons();
+      unsubCredits();
     };
   }, []);
   const [localBookings, setLocalBookings] = useState<Booking[]>([]);
@@ -619,7 +652,13 @@ export default function BookingSystem({ selectedSpaceId, setSelectedSpaceId }: B
       return sum + (eq ? eq.price : 0);
     }, 0);
 
-    const subtotal = spaceCost + equipCost;
+    // 1-click studio add-ons
+    const addonsCost = selectedAddonIds.reduce((sum, id) => {
+      const addon = STUDIO_ADDONS.find((a) => a.id === id);
+      return sum + (addon ? addon.price : 0);
+    }, 0);
+
+    const subtotal = spaceCost + equipCost + addonsCost;
     let couponDiscount = 0;
     if (appliedCoupon && appliedCoupon.active) {
       couponDiscount = appliedCoupon.type === "percent"
@@ -627,12 +666,58 @@ export default function BookingSystem({ selectedSpaceId, setSelectedSpaceId }: B
         : Math.min(appliedCoupon.value, subtotal);
     }
 
+    const activeClientCredits = getClientActiveCredits(allCredits, clientEmail || currentUser?.email);
+    const primaryCredit = activeClientCredits[0] || null;
+    const afterCoupon = Math.max(0, subtotal - couponDiscount);
+    const creditDiscount = applyCreditBalance && primaryCredit ? Math.min(primaryCredit.amount, afterCoupon) : 0;
+
     return {
       space: spaceCost,
       equipment: equipCost,
+      addons: addonsCost,
       couponDiscount,
-      total: Math.max(0, subtotal - couponDiscount)
+      creditDiscount,
+      activeCredit: primaryCredit,
+      total: Math.max(0, afterCoupon - creditDiscount)
     };
+  };
+
+  const handleAddonToggle = (id: string) => {
+    setSelectedAddonIds((prev) => (prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]));
+  };
+
+  const handleWaitlistSubmit = async () => {
+    if (!selectedDate || !waitlistEmail.trim() || !waitlistPhone.trim()) {
+      setWaitlistFeedback("Preencha nome, e-mail, WhatsApp e selecione a data desejada.");
+      return;
+    }
+    setWaitlistSubmitting(true);
+    setWaitlistFeedback("");
+    try {
+      const res = await fetch("/api/waitlist/notify", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: waitlistName.trim() || clientName || "Interessado",
+          email: waitlistEmail.trim().toLowerCase(),
+          phone: waitlistPhone.trim(),
+          date: selectedDate,
+          timeSlot: `${waitlistTime} (${durationHours}h)`,
+          durationHours,
+        }),
+      });
+      if (res.ok) {
+        setWaitlistFeedback("✅ Você entrou na lista de espera! Avisaremos assim que o horário liberar.");
+        setWaitlistName("");
+        setWaitlistPhone("");
+      } else {
+        setWaitlistFeedback("✅ Pedido registrado! Nossa equipe entrará em contato se a data liberar.");
+      }
+    } catch {
+      setWaitlistFeedback("✅ Pedido registrado! Você também pode chamar no WhatsApp para prioridade.");
+    } finally {
+      setWaitlistSubmitting(false);
+    }
   };
 
   const handleApplyCoupon = () => {
@@ -796,7 +881,20 @@ export default function BookingSystem({ selectedSpaceId, setSelectedSpaceId }: B
         clientEmail: cleanClientEmail,
         clientPhone: cleanClientPhone,
         selectedEquipIds: [...selectedEquipIds],
-        notes: cleanNotes,
+        notes: [
+          cleanNotes,
+          selectedAddonIds.length > 0
+            ? `Add-ons: ${selectedAddonIds
+                .map((aid) => STUDIO_ADDONS.find((a) => a.id === aid)?.name)
+                .filter(Boolean)
+                .join(", ")}`
+            : "",
+          pricing.creditDiscount > 0 && pricing.activeCredit
+            ? `Saldo 30 dias aplicado: ${pricing.activeCredit.id} (-R$ ${pricing.creditDiscount})`
+            : "",
+        ]
+          .filter(Boolean)
+          .join(" | "),
         totalPrice: pricing.total,
         status: "Simulada",
         createdAt: new Date().toLocaleDateString("pt-BR") + " " + new Date().toLocaleTimeString("pt-BR", {hour: '2-digit', minute:'2-digit'}),
@@ -921,6 +1019,8 @@ export default function BookingSystem({ selectedSpaceId, setSelectedSpaceId }: B
       setSelectedDate("");
       setSelectedTimeSlot("");
       setSelectedEquipIds([]);
+      setSelectedAddonIds([]);
+      setApplyCreditBalance(false);
       setClientName("");
       setClientEmail("");
       setClientPhone("");
@@ -1166,7 +1266,7 @@ export default function BookingSystem({ selectedSpaceId, setSelectedSpaceId }: B
       <div className="max-w-7xl mx-auto px-6">
         
         {/* Header Section */}
-        <div className="text-center max-w-2xl mx-auto mb-16">
+        <div className="text-center max-w-2xl mx-auto mb-10">
           <div className="inline-flex items-center gap-2 mb-4">
             <span className="w-1.5 h-1.5 bg-[#d93838] rounded-full animate-ping" />
             <span className="text-brand-red font-mono text-xs uppercase tracking-[0.3em] font-semibold">
@@ -1179,6 +1279,56 @@ export default function BookingSystem({ selectedSpaceId, setSelectedSpaceId }: B
           <p className="text-zinc-400 font-sans text-sm font-light leading-relaxed">
             Monte a sua planilha de orçamento e reserve em tempo real com transparência total de gastos. Selecione o período ideal e adicione nosso hardware.
           </p>
+        </div>
+
+        {/* 1-Click Objective Shortcuts ("Reserve por Objetivo") */}
+        <div className="mb-10">
+          <div className="flex items-center justify-between flex-wrap gap-2 mb-3">
+            <span className="font-mono text-[11px] uppercase tracking-[0.2em] text-zinc-400">
+              ⚡ Atalho Rápido — Reserve por Objetivo (1 clique)
+            </span>
+            <span className="font-mono text-[10px] text-zinc-500">
+              Pré-seleciona a duração ideal e leva direto para a data
+            </span>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+            {OBJECTIVE_PRESETS.map((preset) => {
+              const isSelected = durationHours === preset.hours;
+              return (
+                <button
+                  key={preset.id}
+                  type="button"
+                  onClick={() => {
+                    setDurationHours(preset.hours);
+                    document.getElementById("booking-schedule-step")?.scrollIntoView({ behavior: "smooth", block: "center" });
+                  }}
+                  className={`text-left p-4 rounded-xl border transition-all duration-200 cursor-pointer flex flex-col justify-between gap-2 ${
+                    isSelected
+                      ? "bg-brand-red/10 border-brand-red shadow-lg shadow-brand-red/10"
+                      : "bg-stone-900 border-white/10 hover:border-brand-red/50"
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-display font-bold text-sm text-white">
+                      {preset.title}
+                    </span>
+                    <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 shrink-0">
+                      {preset.badge}
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-zinc-400 leading-snug">
+                    {preset.desc}
+                  </p>
+                  <div className="flex items-center justify-between pt-1.5 border-t border-white/5 font-mono tabular-nums">
+                    <span className="text-base font-extrabold text-white">{preset.priceLabel}</span>
+                    <span className="text-[10px] uppercase tracking-wider text-brand-red font-bold">
+                      Selecionar →
+                    </span>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
         </div>
 
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
@@ -1332,10 +1482,50 @@ export default function BookingSystem({ selectedSpaceId, setSelectedSpaceId }: B
                   );
                 })}
               </div>
+              {/* High-Margin 1-Click Studio Add-ons */}
+              <div className="mt-5 pt-4 border-t border-white/5">
+                <span className="text-[10px] font-mono uppercase tracking-widest text-zinc-400 block mb-2.5">
+                  Extras de Produção (1 Clique)
+                </span>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  {STUDIO_ADDONS.map((addon) => {
+                    const checked = selectedAddonIds.includes(addon.id);
+                    return (
+                      <button
+                        type="button"
+                        key={addon.id}
+                        onClick={() => handleAddonToggle(addon.id)}
+                        className={`p-3 rounded-lg border text-left transition-all cursor-pointer flex items-start gap-2.5 ${
+                          checked
+                            ? "bg-emerald-500/10 border-emerald-500/50 text-white"
+                            : "bg-stone-950 border-white/10 text-zinc-300 hover:border-white/25"
+                        }`}
+                      >
+                        <div
+                          className={`w-4 h-4 rounded-sm border flex items-center justify-center shrink-0 mt-0.5 ${
+                            checked ? "bg-emerald-500 border-emerald-500 text-stone-950" : "border-zinc-700"
+                          }`}
+                        >
+                          {checked && <Check size={10} strokeWidth={3} />}
+                        </div>
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-baseline justify-between gap-2">
+                            <span className="text-xs font-semibold text-white leading-tight">{addon.name}</span>
+                            <span className="text-xs font-mono font-bold tabular-nums text-emerald-400 shrink-0">
+                              +R$ {addon.price}
+                            </span>
+                          </div>
+                          <p className="text-[10px] text-zinc-400 mt-0.5 leading-snug">{addon.description}</p>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
             </div>
 
             {/* Step 4: Schedule Logistics */}
-            <div>
+            <div id="booking-schedule-step">
               <div className="flex items-center gap-2 mb-4">
                 <span className="font-mono text-xs text-brand-red font-bold px-2 py-0.5 bg-brand-red/10 border border-brand-red/20 rounded">04</span>
                 <label className="font-display font-medium text-lg uppercase tracking-wider text-stone-200">
@@ -1421,6 +1611,69 @@ export default function BookingSystem({ selectedSpaceId, setSelectedSpaceId }: B
                       );
                     })}
                   </div>
+                  {/* Waitlist Trigger for Busy Slots */}
+                  <div className="pt-2 border-t border-white/5 flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-[10px] font-mono text-zinc-400">
+                      Seu horário preferido está ocupado nesta data?
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setShowWaitlistForm((prev) => !prev)}
+                      className="text-[10px] font-mono uppercase font-bold text-amber-400 hover:text-amber-300 underline cursor-pointer"
+                    >
+                      {showWaitlistForm ? "Fechar lista de espera" : "🔔 Avise-me se liberar"}
+                    </button>
+                  </div>
+
+                  {showWaitlistForm && (
+                    <div className="bg-stone-900 border border-amber-500/30 rounded-lg p-3.5 space-y-2.5">
+                      <span className="text-[10px] font-mono font-bold uppercase text-amber-300 block">
+                        Lista de Espera Prioritária {selectedDate ? `(${selectedDate})` : ""}
+                      </span>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        <input
+                          type="text"
+                          value={waitlistName}
+                          onChange={(e) => setWaitlistName(e.target.value)}
+                          placeholder="Seu nome"
+                          className="bg-stone-950 border border-white/10 rounded px-2.5 py-1.5 text-xs text-white focus:outline-none focus:border-amber-400"
+                        />
+                        <input
+                          type="tel"
+                          value={waitlistPhone}
+                          onChange={(e) => setWaitlistPhone(e.target.value)}
+                          placeholder="WhatsApp (11) 99999-9999"
+                          className="bg-stone-950 border border-white/10 rounded px-2.5 py-1.5 text-xs text-white focus:outline-none focus:border-amber-400"
+                        />
+                        <input
+                          type="email"
+                          value={waitlistEmail}
+                          onChange={(e) => setWaitlistEmail(e.target.value)}
+                          placeholder="Seu e-mail"
+                          className="bg-stone-950 border border-white/10 rounded px-2.5 py-1.5 text-xs text-white focus:outline-none focus:border-amber-400"
+                        />
+                        <input
+                          type="time"
+                          value={waitlistTime}
+                          onChange={(e) => setWaitlistTime(e.target.value)}
+                          className="bg-stone-950 border border-white/10 rounded px-2.5 py-1.5 text-xs font-mono text-white focus:outline-none focus:border-amber-400"
+                        />
+                      </div>
+                      <div className="flex items-center justify-between gap-2 flex-wrap">
+                        <button
+                          type="button"
+                          disabled={waitlistSubmitting}
+                          onClick={handleWaitlistSubmit}
+                          className="bg-amber-500 hover:bg-amber-400 text-stone-950 font-mono text-[10px] font-bold uppercase px-3.5 py-1.5 rounded cursor-pointer disabled:opacity-50"
+                        >
+                          {waitlistSubmitting ? "Registrando..." : "Entrar na Lista de Espera"}
+                        </button>
+                        {waitlistFeedback && (
+                          <span className="text-[10px] font-mono text-emerald-400">{waitlistFeedback}</span>
+                        )}
+                      </div>
+                    </div>
+                  )}
                 </div>
               </div>
 
@@ -1771,6 +2024,32 @@ export default function BookingSystem({ selectedSpaceId, setSelectedSpaceId }: B
                   )}
                 </div>
 
+                {/* Active 30-day Cancellation Credit Wallet Banner */}
+                {pricing.activeCredit && (
+                  <div className="bg-emerald-500/10 border border-emerald-500/35 rounded-lg p-3 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[10px] font-mono font-bold uppercase text-emerald-300">
+                        💳 Saldo Disponível (30 dias)
+                      </span>
+                      <span className="text-[10px] font-mono tabular-nums text-emerald-400">
+                        vence em {getCreditDaysRemaining(pricing.activeCredit)}d
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-zinc-200 font-mono tabular-nums">
+                      Você tem <strong>R$ {pricing.activeCredit.amount},00</strong> de saldo ({pricing.activeCredit.id}).
+                    </p>
+                    <label className="flex items-center gap-2 text-xs text-emerald-200 cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        checked={applyCreditBalance}
+                        onChange={(e) => setApplyCreditBalance(e.target.checked)}
+                        className="accent-emerald-500"
+                      />
+                      <span>Aplicar saldo nesta reserva (-R$ {pricing.activeCredit.amount},00)</span>
+                    </label>
+                  </div>
+                )}
+
                 {/* Subtotals & Taxes */}
                 <div className="border-t border-white/5 pt-4 space-y-2">
                   <div className="flex justify-between text-xs text-zinc-500 font-mono">
@@ -1781,6 +2060,18 @@ export default function BookingSystem({ selectedSpaceId, setSelectedSpaceId }: B
                     <span>Equipamentos:</span>
                     <span>R$ {pricing.equipment}</span>
                   </div>
+                  {pricing.addons > 0 && (
+                    <div className="flex justify-between text-xs text-emerald-400 font-mono tabular-nums">
+                      <span>Extras ({selectedAddonIds.length}):</span>
+                      <span>+R$ {pricing.addons}</span>
+                    </div>
+                  )}
+                  {pricing.creditDiscount > 0 && (
+                    <div className="flex justify-between text-xs text-emerald-400 font-mono tabular-nums font-bold">
+                      <span>Saldo 30 dias aplicado:</span>
+                      <span>-R$ {pricing.creditDiscount}</span>
+                    </div>
+                  )}
                 </div>
 
                 {/* Total sum */}

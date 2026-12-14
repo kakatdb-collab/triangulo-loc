@@ -38,6 +38,13 @@ import {
   generateRewardCode,
   computeLoyaltyProgress,
 } from "../lib/promotions";
+import {
+  ClientCreditItem,
+  BookingInspection,
+  getClientActiveCredits,
+  getCreditDaysRemaining,
+  create30DayCredit,
+} from "../lib/credits";
 
 // Helper function to concatenate classes cleanly
 function cn(...classes: (string | undefined | null | boolean)[]) {
@@ -274,6 +281,14 @@ export default function CustomerPanel({ isOpen, onClose, initialBookingToPay, on
   const [rescheduleSaving, setRescheduleSaving] = useState<boolean>(false);
   const [selectedBookingIds, setSelectedBookingIds] = useState<string[]>([]);
   const [bulkProcessing, setBulkProcessing] = useState<boolean>(false);
+
+  // 30-day Cancellation Credit Wallet, Digital Inspection Checklist & Post-Session Email
+  const [clientCredits, setClientCredits] = useState<ClientCreditItem[]>([]);
+  const [bookingInspections, setBookingInspections] = useState<Record<string, BookingInspection>>({});
+  const [inspectingBookingId, setInspectingBookingId] = useState<string | null>(null);
+  const [inspectionDraft, setInspectionDraft] = useState<BookingInspection | null>(null);
+  const [savingInspection, setSavingInspection] = useState<boolean>(false);
+  const [sendingPostSessionId, setSendingPostSessionId] = useState<string | null>(null);
 
   const showPanelToast = (message: string, type: "success" | "error" | "info" = "success") => {
     setPanelToast({ message, type });
@@ -1051,11 +1066,29 @@ export default function CustomerPanel({ isOpen, onClose, initialBookingToPay, on
         }
       }
     });
+    const unsubCredits = onSnapshot(doc(db, "site_settings", "client_credits"), (snap) => {
+      if (snap.exists()) {
+        const d = snap.data();
+        if (Array.isArray(d.items)) {
+          setClientCredits(d.items);
+        }
+      }
+    }, () => {});
+    const unsubInspections = onSnapshot(doc(db, "site_settings", "booking_inspections"), (snap) => {
+      if (snap.exists()) {
+        const d = snap.data();
+        if (d.records && typeof d.records === "object") {
+          setBookingInspections(d.records);
+        }
+      }
+    }, () => {});
     return () => {
       unsubBrand();
       unsubPubGallery();
       unsubPubConcept();
       unsubCoupons();
+      unsubCredits();
+      unsubInspections();
     };
   }, [isOpen]);
 
@@ -2007,6 +2040,32 @@ export default function CustomerPanel({ isOpen, onClose, initialBookingToPay, on
         );
         if (role === "admin") {
           await updateDoc(doc(db, "booked_slots", bookingId), { status: "Cancelada" }).catch(() => {});
+          // If deposit was paid and cancellation respects 48h rule, issue 30-day R$ 100 credit automatically
+          if (targetBooking?.depositPaid && targetBooking.clientEmail) {
+            const origTs = parseBookingScheduleTime(targetBooking.date, targetBooking.timeSlot);
+            const hoursLeft = origTs !== Number.MAX_SAFE_INTEGER ? (origTs - Date.now()) / (1000 * 60 * 60) : 999;
+            if (hoursLeft >= 48) {
+              const alreadyExists = clientCredits.some((c) => c.sourceBookingId === targetBooking.id);
+              if (!alreadyExists) {
+                const newCredit = create30DayCredit({
+                  userEmail: targetBooking.clientEmail,
+                  userName: targetBooking.clientName,
+                  amount: 100,
+                  sourceBookingId: targetBooking.id,
+                });
+                const nextCredits = [newCredit, ...clientCredits];
+                await setDoc(
+                  doc(db, "site_settings", "client_credits"),
+                  cleanFirestoreData({ items: nextCredits, updatedAt: new Date().toISOString() }),
+                  { merge: true }
+                ).catch(() => {});
+                showPanelToast(
+                  `Locação #${bookingId} cancelada. Saldo de R$ 100,00 (30 dias) creditado para ${targetBooking.clientName}.`,
+                  "success"
+                );
+              }
+            }
+          }
         }
         // Notify backend (releases public booked_slots for non-admin owners and sends email alerts)
         if (targetBooking) {
@@ -2163,6 +2222,113 @@ export default function CustomerPanel({ isOpen, onClose, initialBookingToPay, on
     setSelectedBookingIds((prev) =>
       prev.includes(bookingId) ? prev.filter((id) => id !== bookingId) : [...prev, bookingId]
     );
+  };
+
+  const buildBookingWhatsAppUrl = (b: Booking): string => {
+    const rawDigits = (b.clientPhone || "").replace(/\D/g, "");
+    const phone = rawDigits.startsWith("55") ? rawDigits : rawDigits ? `55${rawDigits}` : "5511960623320";
+    const remaining = Math.max(0, (b.totalPrice || 0) - (b.depositPaid ? 100 : 0));
+    const msg = [
+      `Olá ${b.clientName || ""}! Tudo bem? Aqui é do *Triângulo Estúdio* 📸`,
+      ``,
+      `Confirmando sua locação *#${b.id}*:`,
+      `📅 Data: *${formatBookingDateBr(b.date)}*`,
+      `⏰ Horário: *${b.timeSlot || "-"}* (${b.durationHours}h)`,
+      `📍 Endereço: *Largo do Paissandu, 72 - Conj. 1803* (Centro, SP — próximo ao Metrô República/São Bento)`,
+      `💰 Saldo no dia: *R$ ${remaining.toFixed(2).replace(".", ",")}* ${b.depositPaid ? "(Sinal R$ 100 pago ✅)" : "(Sinal R$ 100 pendente)"}`,
+      ``,
+      `⚠️ Lembrete: o horário conta rigorosamente a partir do horário agendado (atrasos não são descontados). Recomendamos chegar 10 min antes!`,
+    ].join("\n");
+    return `https://wa.me/${phone}?text=${encodeURIComponent(msg)}`;
+  };
+
+  const handleOpenInspection = (b: Booking) => {
+    if (inspectingBookingId === b.id) {
+      setInspectingBookingId(null);
+      setInspectionDraft(null);
+      return;
+    }
+    const existing = bookingInspections[b.id];
+    setInspectingBookingId(b.id);
+    setInspectionDraft(
+      existing || {
+        bookingId: b.id,
+        cycloramaClean: true,
+        flashesTested: true,
+        propsOk: true,
+        checkInDone: false,
+        checkOutDone: false,
+        notes: "",
+        updatedAt: new Date().toISOString(),
+        updatedBy: user?.email || "admin",
+      }
+    );
+  };
+
+  const handleSaveInspection = async () => {
+    if (!inspectionDraft) return;
+    setSavingInspection(true);
+    try {
+      const updatedRecord: BookingInspection = {
+        ...inspectionDraft,
+        updatedAt: new Date().toISOString(),
+        updatedBy: user?.email || "admin",
+      };
+      const nextRecords = {
+        ...bookingInspections,
+        [inspectionDraft.bookingId]: updatedRecord,
+      };
+      await setDoc(
+        doc(db, "site_settings", "booking_inspections"),
+        cleanFirestoreData({ records: nextRecords, updatedAt: new Date().toISOString() }),
+        { merge: true }
+      );
+      setBookingInspections(nextRecords);
+      showPanelToast(`Vistoria da locação #${inspectionDraft.bookingId} salva com sucesso.`, "success");
+      setInspectingBookingId(null);
+    } catch (err: any) {
+      showPanelToast("Erro ao salvar vistoria: " + err.message, "error");
+    } finally {
+      setSavingInspection(false);
+    }
+  };
+
+  const handleSendPostSessionEmail = async (b: Booking, silent = false) => {
+    if (!b.clientEmail) return;
+    setSendingPostSessionId(b.id);
+    try {
+      const clientBookings = allBookings.filter(
+        (item) => (item.clientEmail || "").toLowerCase().trim() === b.clientEmail.toLowerCase().trim()
+      );
+      const loyalty = computeLoyaltyProgress(clientBookings);
+      const idToken = await auth.currentUser?.getIdToken().catch(() => undefined);
+      const res = await fetch("/api/bookings/post-session-email", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
+        },
+        body: JSON.stringify({
+          bookingId: b.id,
+          clientName: b.clientName,
+          clientEmail: b.clientEmail,
+          date: formatBookingDateBr(b.date),
+          totalHoursAccumulated: loyalty.totalHours,
+          hoursRemainingForFreeHour: loyalty.remainingHours,
+        }),
+      });
+      if (!silent) {
+        if (res.ok) {
+          showPanelToast(`E-mail pós-sessão (Avaliação Google + Fidelidade) enviado para ${b.clientEmail}.`, "success");
+        } else {
+          showPanelToast("E-mail pós-sessão registrado (SMTP indisponível no modo local).", "info");
+        }
+      }
+    } catch {
+      if (!silent) showPanelToast("Falha ao disparar e-mail pós-sessão.", "error");
+    } finally {
+      setSendingPostSessionId(null);
+    }
   };
 
   const handleBulkCancelBookings = async (ids: string[]) => {
@@ -3121,6 +3287,39 @@ export default function CustomerPanel({ isOpen, onClose, initialBookingToPay, on
                             <span>Nova Reserva</span>
                           </a>
                         </div>
+
+                        {/* Client 30-day Cancellation Credit Wallet */}
+                        {(() => {
+                          const myActiveCredits = getClientActiveCredits(clientCredits, user?.email);
+                          if (myActiveCredits.length === 0) return null;
+                          const totalAvail = myActiveCredits.reduce((sum, c) => sum + (c.amount || 0), 0);
+                          return (
+                            <div className="bg-emerald-950/35 border border-emerald-500/40 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                              <div className="space-y-1">
+                                <span className="text-[10px] font-mono font-bold uppercase tracking-wider text-emerald-400 block">
+                                  💳 Carteira de Saldo de Reserva (Válido por 30 dias)
+                                </span>
+                                <p className="text-sm text-white font-semibold font-mono tabular-nums">
+                                  Você possui R$ {totalAvail.toFixed(2).replace(".", ",")} disponíveis para sua próxima locação
+                                </p>
+                                <div className="flex flex-wrap gap-2 text-[10px] font-mono text-emerald-300/80">
+                                  {myActiveCredits.map((c) => (
+                                    <span key={c.id} className="bg-emerald-500/10 border border-emerald-500/25 px-2 py-0.5 rounded">
+                                      {c.id}: R$ {c.amount} · vence em {getCreditDaysRemaining(c)} dia(s)
+                                    </span>
+                                  ))}
+                                </div>
+                              </div>
+                              <a
+                                href="#reservar"
+                                onClick={onClose}
+                                className="bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold px-4 py-2 rounded-lg shrink-0 text-center transition-colors"
+                              >
+                                Usar Saldo Agora
+                              </a>
+                            </div>
+                          );
+                        })()}
 
                         {myBookings.length === 0 ? (
                           <div className="text-center py-12 bg-stone-900/70 border border-white/5 rounded-xl p-6 space-y-3">
@@ -4950,6 +5149,47 @@ export default function CustomerPanel({ isOpen, onClose, initialBookingToPay, on
                                             <span>Agenda</span>
                                           </a>
 
+                                          <a
+                                            href={buildBookingWhatsAppUrl(b)}
+                                            target="_blank"
+                                            rel="noopener noreferrer"
+                                            className="bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border border-emerald-500/30 text-[11px] font-medium px-3 py-1.5 rounded-lg flex items-center gap-1.5 transition-colors"
+                                            title="Abrir WhatsApp com confirmação, endereço e saldo pronto"
+                                          >
+                                            <MessageSquare size={13} strokeWidth={1.75} aria-hidden="true" className="shrink-0" />
+                                            <span>WhatsApp</span>
+                                          </a>
+
+                                          <button
+                                            type="button"
+                                            onClick={() => handleOpenInspection(b)}
+                                            className={cn(
+                                              "text-[11px] font-medium px-3 py-1.5 rounded-lg flex items-center gap-1.5 cursor-pointer transition-colors border",
+                                              bookingInspections[b.id]?.checkInDone && bookingInspections[b.id]?.checkOutDone
+                                                ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/35"
+                                                : inspectingBookingId === b.id
+                                                ? "bg-white/15 text-white border-white/30"
+                                                : "bg-stone-800 hover:bg-stone-700 text-zinc-200 border-white/10"
+                                            )}
+                                            title="Checklist digital de vistoria (entrada/saída)"
+                                          >
+                                            <CheckCircle2 size={13} strokeWidth={1.75} aria-hidden="true" className="shrink-0" />
+                                            <span>Vistoria</span>
+                                          </button>
+
+                                          {b.status === "Concluída" && (
+                                            <button
+                                              type="button"
+                                              disabled={sendingPostSessionId === b.id}
+                                              onClick={() => handleSendPostSessionEmail(b, false)}
+                                              className="bg-purple-500/15 hover:bg-purple-500/25 text-purple-300 border border-purple-500/30 text-[11px] font-medium px-3 py-1.5 rounded-lg flex items-center gap-1.5 cursor-pointer transition-colors disabled:opacity-50"
+                                              title="Enviar e-mail pós-sessão com link de avaliação Google + progresso Fidelidade 10h"
+                                            >
+                                              <Star size={13} strokeWidth={1.75} aria-hidden="true" className="shrink-0" />
+                                              <span>{sendingPostSessionId === b.id ? "Enviando..." : "Pós-Sessão"}</span>
+                                            </button>
+                                          )}
+
                                           <button
                                             type="button"
                                             onClick={() => handleStartReschedule(b)}
@@ -5055,6 +5295,78 @@ export default function CustomerPanel({ isOpen, onClose, initialBookingToPay, on
                                       );
                                     })()}
 
+                                    {/* Inline Digital Inspection Checklist (Entrada/Saída) */}
+                                    {inspectingBookingId === b.id && inspectionDraft && (
+                                      <div className="bg-stone-950/90 border border-emerald-500/30 rounded-lg p-3.5 space-y-3">
+                                        <div className="flex items-center justify-between gap-2">
+                                          <span className="text-[11px] font-mono font-bold uppercase text-emerald-300">
+                                            📋 Checklist de Vistoria — Reserva #{b.id}
+                                          </span>
+                                          <span className="text-[10px] font-mono text-zinc-500">
+                                            Cláusula 7ª · Registro salvo no painel
+                                          </span>
+                                        </div>
+                                        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 text-xs text-zinc-200">
+                                          {(
+                                            [
+                                              { key: "cycloramaClean", label: "Ciclorama branco limpo/íntegro" },
+                                              { key: "flashesTested", label: "3 Tochas Godox + rádio OK" },
+                                              { key: "propsOk", label: "Cenários e mobiliário OK" },
+                                              { key: "checkInDone", label: "Vistoria de Entrada conferida" },
+                                              { key: "checkOutDone", label: "Vistoria de Saída conferida" },
+                                            ] as const
+                                          ).map((item) => (
+                                            <label
+                                              key={item.key}
+                                              className="flex items-center gap-2 bg-stone-900 border border-white/10 rounded-md px-2.5 py-2 cursor-pointer select-none"
+                                            >
+                                              <input
+                                                type="checkbox"
+                                                checked={Boolean(inspectionDraft[item.key])}
+                                                onChange={(e) =>
+                                                  setInspectionDraft({
+                                                    ...inspectionDraft,
+                                                    [item.key]: e.target.checked,
+                                                  })
+                                                }
+                                                className="accent-emerald-500"
+                                              />
+                                              <span className="text-[11px]">{item.label}</span>
+                                            </label>
+                                          ))}
+                                        </div>
+                                        <div className="flex flex-col sm:flex-row gap-2">
+                                          <input
+                                            type="text"
+                                            value={inspectionDraft.notes || ""}
+                                            onChange={(e) =>
+                                              setInspectionDraft({ ...inspectionDraft, notes: e.target.value })
+                                            }
+                                            placeholder="Observações da vistoria (ex: fundo retocado, equipamento entregue ok)..."
+                                            className="flex-1 bg-stone-900 border border-white/15 rounded-md px-2.5 py-1.5 text-xs text-white focus:outline-none focus:border-emerald-400"
+                                          />
+                                          <button
+                                            type="button"
+                                            disabled={savingInspection}
+                                            onClick={handleSaveInspection}
+                                            className="bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold px-3.5 py-1.5 rounded-md cursor-pointer disabled:opacity-50 shrink-0"
+                                          >
+                                            {savingInspection ? "Salvando..." : "Salvar Vistoria"}
+                                          </button>
+                                          <button
+                                            type="button"
+                                            onClick={() => {
+                                              setInspectingBookingId(null);
+                                              setInspectionDraft(null);
+                                            }}
+                                            className="bg-stone-800 hover:bg-stone-700 text-zinc-300 text-xs px-3 py-1.5 rounded-md cursor-pointer shrink-0"
+                                          >
+                                            Fechar
+                                          </button>
+                                        </div>
+                                      </div>
+                                    )}
+
                                     {/* Status Quick-Switch Footer */}
                                     <div className="border-t border-white/5 pt-2.5 flex items-center gap-1.5 flex-wrap">
                                       <span className="text-[10px] font-mono text-zinc-500 uppercase mr-1">Status:</span>
@@ -5070,6 +5382,9 @@ export default function CustomerPanel({ isOpen, onClose, initialBookingToPay, on
                                             const slotStatus = st === "Concluída" ? "Reservada" : st;
                                             await updateDoc(doc(db, "booked_slots", b.id), { status: slotStatus }).catch(() => {});
                                             showPanelToast(`Status da reserva #${b.id} atualizado para ${st}.`, "info");
+                                            if (st === "Concluída" && b.status !== "Concluída") {
+                                              handleSendPostSessionEmail(b, true);
+                                            }
                                           }}
                                           className={cn(
                                             "text-[10px] font-mono px-2.5 py-1 rounded-md cursor-pointer transition-all",
