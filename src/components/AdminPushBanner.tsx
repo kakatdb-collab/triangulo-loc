@@ -17,7 +17,7 @@ import {
   Save,
   ExternalLink,
 } from "lucide-react";
-import { auth } from "../lib/firebase";
+import { auth, onAuthStateChanged } from "../lib/firebase";
 import {
   isIOSDevice,
   isStandalonePwa,
@@ -93,19 +93,24 @@ export default function AdminPushBanner() {
         }
       }
 
-      const idToken = await auth.currentUser?.getIdToken().catch(() => undefined);
-      const authHeaders: Record<string, string> = idToken ? { Authorization: `Bearer ${idToken}` } : {};
-
+      // 1. Pre-fetch VAPID public key immediately (no auth needed — keeps iOS Safari tap gesture instant)
       try {
-        const res = await fetch("/api/push/vapid-public-key", { headers: authHeaders });
+        const res = await fetch("/api/push/vapid-public-key");
         if (res.ok) {
           const data = await res.json();
           if (active && data.publicKey) setVapidPublicKey(data.publicKey);
         }
       } catch {}
+    })();
 
+    // 2. Load WhatsApp alert config once Firebase Auth user is hydrated
+    const unsubAuth = onAuthStateChanged(auth, async (u) => {
+      if (!u || !active) return;
       try {
-        const waRes = await fetch("/api/admin/whatsapp-alerts/config", { headers: authHeaders });
+        const idToken = await u.getIdToken(true).catch(() => undefined);
+        const waRes = await fetch("/api/admin/whatsapp-alerts/config", {
+          headers: idToken ? { Authorization: `Bearer ${idToken}` } : {},
+        });
         if (waRes.ok && active) {
           const d = await waRes.json();
           setWaEnabled(Boolean(d.enabled));
@@ -124,10 +129,11 @@ export default function AdminPushBanner() {
           setWaHasZapiToken(Boolean(d.hasZapiToken));
         }
       } catch {}
-    })();
+    });
 
     return () => {
       active = false;
+      unsubAuth();
     };
   }, [pushSupported]);
 

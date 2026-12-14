@@ -106,6 +106,20 @@ async function requireAuth(req: express.Request, res: express.Response, next: ex
   next();
 }
 
+async function isVerifiedAdmin(verified: { uid: string; email: string }): Promise<boolean> {
+  if (ADMIN_EMAILS.has(verified.email)) return true;
+  const envAdmin = (process.env.ADMIN_EMAIL || "").toLowerCase();
+  if (envAdmin && envAdmin.split(",").map((s) => s.trim()).includes(verified.email)) return true;
+  try {
+    const db = getServerDb();
+    if (db) {
+      const snap = await getDoc(doc(db, "users", verified.uid));
+      if (snap.exists() && snap.data()?.role === "admin") return true;
+    }
+  } catch {}
+  return false;
+}
+
 async function requireAdminAuth(req: express.Request, res: express.Response, next: express.NextFunction) {
   const authHeader = req.headers.authorization || "";
   const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
@@ -113,8 +127,12 @@ async function requireAdminAuth(req: express.Request, res: express.Response, nex
     return res.status(401).json({ error: "Acesso administrativo requer autenticação." });
   }
   const verified = await verifyFirebaseIdToken(token);
-  if (!verified || !ADMIN_EMAILS.has(verified.email)) {
-    return res.status(403).json({ error: "Acesso restrito a administradores." });
+  if (!verified) {
+    return res.status(401).json({ error: "Sessão expirada ou falha ao validar token Firebase. Faça login novamente." });
+  }
+  const adminAllowed = await isVerifiedAdmin(verified);
+  if (!adminAllowed) {
+    return res.status(403).json({ error: `Acesso restrito a administradores (${verified.email}).` });
   }
   (req as any).authUser = verified;
   next();
@@ -1014,7 +1032,8 @@ async function sendAdminPushNotification(payload: {
   }
 }
 
-app.get("/api/push/vapid-public-key", requireAdminAuth, (_req, res) => {
+// VAPID public key is intentionally public (only subscribe/test require admin auth)
+app.get("/api/push/vapid-public-key", (_req, res) => {
   const keys = getOrInitVapidKeys();
   return res.json({ publicKey: keys.publicKey });
 });
