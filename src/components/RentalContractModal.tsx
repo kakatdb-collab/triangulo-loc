@@ -278,8 +278,8 @@ export default function RentalContractModal({ booking, isOpen, onClose }: Rental
           text: `Zelar pela conservação do ESPAÇO e dos equipamentos disponibilizados, cumprir a legislação aplicável, obter autorizações necessárias e devolver o ESPAÇO nas mesmas condições em que o recebeu.`
         },
         {
-          title: "CLÁUSULA 7ª – RESPONSABILIDADE CIVIL E INDENIZAÇÃO",
-          text: `O(A) LOCATÁRIO(A) responderá integralmente por quaisquer danos materiais, morais, corporais ou patrimoniais causados ao LOCADOR(A), ao imóvel, aos equipamentos, a outros usuários ou a terceiros em razão de sua conduta ou de seus convidados.`
+          title: "CLÁUSULA 7ª – RESPONSABILIDADE CIVIL, FUNDOS COLORIDOS E INDENIZAÇÃO",
+          text: `O(A) LOCATÁRIO(A) responderá integralmente por quaisquer danos materiais, morais, corporais ou patrimoniais causados ao LOCADOR(A), ao imóvel, aos equipamentos, a outros usuários ou a terceiros em razão de sua conduta ou de seus convidados. Parágrafo Único (Fundos Coloridos): O uso dos fundos cinza e preto é gratuito; cores adicionais (rosa, verde, amarelo, marrom) custam R$ 50,00 por cor utilizada. Em caso de sujeira, rasgo ou dano em trecho maior que 1 metro (1m) do fundo colorido, será cobrado o valor adicional de R$ 50,00 por metro danificado.`
         },
         {
           title: "CLÁUSULA 8ª – IMAGENS, DIREITOS DE IMAGEM E REDES SOCIAIS",
@@ -645,6 +645,9 @@ export default function RentalContractModal({ booking, isOpen, onClose }: Rental
               </h3>
               <p>
                 O(A) LOCATÁRIO(A) responderá integralmente por quaisquer danos materiais, morais, corporais, estéticos ou patrimoniais causados ao(à) LOCADOR(A), ao imóvel, aos equipamentos, a outros usuários, a vizinhos, a clientes ou a terceiros, em razão de sua conduta, de seus colaboradores, convidados, contratados, modelos, fornecedores ou clientes, obrigando-se a ressarcir todos os prejuízos, inclusive honorários advocatícios, custas e despesas decorrentes de reclamações judiciais ou extrajudiciais.
+              </p>
+              <p className="mt-2 p-2.5 rounded bg-amber-50 border border-amber-300 text-amber-950 text-xs">
+                <strong>Parágrafo Único — Fundos Coloridos:</strong> O uso dos fundos cinza e preto é gratuito; cada cor adicional (rosa, verde, amarelo, marrom) tem taxa de R$ 50,00 por uso. Caso o(a) LOCATÁRIO(A) suje, rasgue ou estrague um trecho maior que <strong>1 metro (1m)</strong>, será cobrado um adicional de <strong>R$ 50,00 por metro danificado</strong>.
               </p>
               <p className="pl-3 border-l border-brand-red/30 print:border-gray-400 my-1">
                 <strong>Parágrafo Único.</strong> Caso o(a) LOCADOR(A) venha a ser demandado(a), autuado(a), responsabilizado(a) ou sofra qualquer prejuízo em razão de atos, omissões ou atividades do(a) LOCATÁRIO(A), este(a) deverá assumir integralmente a responsabilidade pelo evento, promovendo o reembolso de todos os valores despendidos.

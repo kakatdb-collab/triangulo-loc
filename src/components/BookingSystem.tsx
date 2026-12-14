@@ -24,7 +24,8 @@ import {
   User,
   Shield,
   Eye,
-  EyeOff
+  EyeOff,
+  AlertCircle
 } from "lucide-react";
 import { jsPDF } from "jspdf";
 import { STUDIO_SPACES, EQUIPMENT_LIST } from "../data";
@@ -39,6 +40,8 @@ import {
 import {
   ClientCreditItem,
   STUDIO_ADDONS,
+  COLORED_BACKGROUNDS,
+  COLORED_BG_DAMAGE_RULE,
   OBJECTIVE_PRESETS,
   getClientActiveCredits,
   getCreditDaysRemaining,
@@ -175,6 +178,7 @@ export default function BookingSystem({ selectedSpaceId, setSelectedSpaceId }: B
   const [appliedCoupon, setAppliedCoupon] = useState<CouponItem | null>(null);
   const [couponMessage, setCouponMessage] = useState<string>("");
   const [selectedAddonIds, setSelectedAddonIds] = useState<string[]>([]);
+  const [selectedBgColors, setSelectedBgColors] = useState<string[]>([]);
   const [allCredits, setAllCredits] = useState<ClientCreditItem[]>([]);
   const [applyCreditBalance, setApplyCreditBalance] = useState<boolean>(false);
 
@@ -658,7 +662,14 @@ export default function BookingSystem({ selectedSpaceId, setSelectedSpaceId }: B
       return sum + (addon ? addon.price : 0);
     }, 0);
 
-    const subtotal = spaceCost + equipCost + addonsCost;
+    // Colored backgrounds (Cinza & Preto free; Rosa, Verde, Amarelo, Marrom = R$ 50 per color)
+    const selectedBgObjects = selectedBgColors
+      .map((cid) => COLORED_BACKGROUNDS.find((bg) => bg.id === cid))
+      .filter((bg): bg is NonNullable<typeof bg> => Boolean(bg));
+    const paidBgColors = selectedBgObjects.filter((bg) => !bg.isFree);
+    const coloredBgCost = selectedBgObjects.reduce((sum, bg) => sum + bg.price, 0);
+
+    const subtotal = spaceCost + equipCost + addonsCost + coloredBgCost;
     let couponDiscount = 0;
     if (appliedCoupon && appliedCoupon.active) {
       couponDiscount = appliedCoupon.type === "percent"
@@ -675,6 +686,9 @@ export default function BookingSystem({ selectedSpaceId, setSelectedSpaceId }: B
       space: spaceCost,
       equipment: equipCost,
       addons: addonsCost,
+      coloredBgCost,
+      selectedBgObjects,
+      paidBgColors,
       couponDiscount,
       creditDiscount,
       activeCredit: primaryCredit,
@@ -684,6 +698,10 @@ export default function BookingSystem({ selectedSpaceId, setSelectedSpaceId }: B
 
   const handleAddonToggle = (id: string) => {
     setSelectedAddonIds((prev) => (prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]));
+  };
+
+  const handleBgColorToggle = (id: string) => {
+    setSelectedBgColors((prev) => (prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]));
   };
 
   const handleWaitlistSubmit = async () => {
@@ -883,6 +901,15 @@ export default function BookingSystem({ selectedSpaceId, setSelectedSpaceId }: B
         selectedEquipIds: [...selectedEquipIds],
         notes: [
           cleanNotes,
+          pricing.selectedBgObjects.length > 0
+            ? `Fundos Coloridos: ${pricing.selectedBgObjects
+                .map((bg) => (bg.isFree ? `${bg.name} (Grátis)` : `${bg.name} (+R$ ${bg.price})`))
+                .join(", ")}${
+                pricing.paidBgColors.length > 0
+                  ? ` — Ciente da regra: dano/sujeira > 1m = R$ 50,00 por metro danificado`
+                  : ""
+              }`
+            : "",
           selectedAddonIds.length > 0
             ? `Add-ons: ${selectedAddonIds
                 .map((aid) => STUDIO_ADDONS.find((a) => a.id === aid)?.name)
@@ -1482,6 +1509,86 @@ export default function BookingSystem({ selectedSpaceId, setSelectedSpaceId }: B
                   );
                 })}
               </div>
+              {/* Colored Backgrounds Selector (Cinza & Preto Free; Rosa, Verde, Amarelo, Marrom = R$ 50/cor) */}
+              <div className="mt-5 pt-4 border-t border-white/5 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <span className="text-[10px] font-mono uppercase tracking-widest text-zinc-300 font-bold block">
+                      Fundos Coloridos (Rolo de Papel)
+                    </span>
+                    <span className="text-[11px] text-zinc-400">
+                      <strong className="text-emerald-400">Cinza e Preto são grátis</strong> • Cores adicionais:{" "}
+                      <strong className="text-white">R$ 50,00 por cor</strong>
+                    </span>
+                  </div>
+                  {pricing.coloredBgCost > 0 && (
+                    <span className="px-2.5 py-1 rounded-full bg-emerald-500/15 border border-emerald-500/40 font-mono text-[11px] font-bold text-emerald-300 tabular-nums">
+                      +R$ {pricing.coloredBgCost},00 ({pricing.paidBgColors.length}{" "}
+                      {pricing.paidBgColors.length === 1 ? "cor paga" : "cores pagas"})
+                    </span>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
+                  {COLORED_BACKGROUNDS.map((bg) => {
+                    const isSelected = selectedBgColors.includes(bg.id);
+                    return (
+                      <button
+                        key={bg.id}
+                        type="button"
+                        onClick={() => handleBgColorToggle(bg.id)}
+                        className={`p-3 rounded-lg border text-left transition-all cursor-pointer flex items-center gap-2.5 ${
+                          isSelected
+                            ? bg.isFree
+                              ? "bg-emerald-500/10 border-emerald-500/60 text-white shadow-sm"
+                              : "bg-brand-red/15 border-brand-red/60 text-white shadow-sm"
+                            : "bg-stone-950 border-white/10 text-zinc-300 hover:border-white/25"
+                        }`}
+                      >
+                        <span
+                          aria-hidden="true"
+                          style={{ backgroundColor: bg.hex }}
+                          className="w-6 h-6 rounded-full border-2 border-white/30 shrink-0 shadow-inner flex items-center justify-center"
+                        >
+                          {isSelected && (
+                            <Check
+                              size={12}
+                              strokeWidth={3}
+                              className={bg.id === "bg_amarelo" ? "text-stone-950" : "text-white"}
+                            />
+                          )}
+                        </span>
+                        <div className="min-w-0 flex-1">
+                          <span className="text-xs font-bold text-white block leading-tight">{bg.name}</span>
+                          <span
+                            className={`text-[10px] font-mono font-bold block mt-0.5 ${
+                              bg.isFree ? "text-emerald-400" : "text-amber-300"
+                            }`}
+                          >
+                            {bg.isFree ? "GRÁTIS (Incluso)" : "+R$ 50,00 / uso"}
+                          </span>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {/* Mandatory Damage Rule Alert when any paid colored background is chosen */}
+                {pricing.paidBgColors.length > 0 && (
+                  <div className="p-3.5 rounded-lg bg-amber-950/50 border border-amber-500/45 text-amber-200 text-xs leading-relaxed flex items-start gap-2.5">
+                    <AlertCircle size={16} className="text-amber-400 shrink-0 mt-0.5" />
+                    <div>
+                      <strong className="text-amber-300 uppercase font-mono text-[10px] tracking-wider block mb-0.5">
+                        Regra Adicional — Uso de Fundo Colorido ({pricing.paidBgColors.map((c) => c.name).join(", ")})
+                      </strong>
+                      <span>
+                        {COLORED_BG_DAMAGE_RULE}
+                      </span>
+                    </div>
+                  </div>
+                )}
+              </div>
+
               {/* High-Margin 1-Click Studio Add-ons */}
               <div className="mt-5 pt-4 border-t border-white/5">
                 <span className="text-[10px] font-mono uppercase tracking-widest text-zinc-400 block mb-2.5">
@@ -2060,6 +2167,16 @@ export default function BookingSystem({ selectedSpaceId, setSelectedSpaceId }: B
                     <span>Equipamentos:</span>
                     <span>R$ {pricing.equipment}</span>
                   </div>
+                  {pricing.selectedBgObjects.length > 0 && (
+                    <div className="flex justify-between text-xs text-amber-300 font-mono tabular-nums gap-2">
+                      <span className="truncate">
+                        Fundos ({pricing.selectedBgObjects.map((b) => b.name).join(", ")}):
+                      </span>
+                      <span className="shrink-0">
+                        {pricing.coloredBgCost > 0 ? `+R$ ${pricing.coloredBgCost}` : "Grátis"}
+                      </span>
+                    </div>
+                  )}
                   {pricing.addons > 0 && (
                     <div className="flex justify-between text-xs text-emerald-400 font-mono tabular-nums">
                       <span>Extras ({selectedAddonIds.length}):</span>

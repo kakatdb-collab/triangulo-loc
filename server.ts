@@ -334,7 +334,7 @@ function generateServerBookingContractPDF(bookingData: any): Buffer {
       "CLAUSULA 2a - NATUREZA JURIDICA: A presente contratacao possui natureza exclusiva de locacao de espaco, inexistindo qualquer vinculo empregaticio ou sociedade.",
       "CLAUSULA 3a - PRAZO, HORARIO AGENDADO E PONTUALIDADE: A locacao vigorara estritamente pelo periodo agendado. ATENCAO: O horario da locacao conta rigorosamente a partir do horario agendado; atrasos na chegada nao serao descontados nem compensados ao final do periodo. Excedentes serao cobrados por hora adicional.",
       "CLAUSULA 4a - PRECO E SINAL: O agendamento e garantido mediante o pagamento do sinal fixo de R$ 100,00, sendo o saldo devido no dia do evento.",
-      "CLAUSULA 5a - RESPONSABILIDADE: O Locatario responde integralmente por quaisquer danos causados ao espaco, equipamentos ou instalacoes durante o periodo.",
+      "CLAUSULA 5a - RESPONSABILIDADE E FUNDOS COLORIDOS: O Locatario responde integralmente por quaisquer danos causados ao espaco, equipamentos ou instalacoes durante o periodo. No uso de fundos coloridos adicionais (R$ 50,00 por cor), caso haja sujeira, rasgo ou dano em trecho maior que 1 metro (1m), sera cobrado o adicional de R$ 50,00 por metro danificado.",
       "CLAUSULA 6a - REMARCACAO (48H / 30 DIAS) E CANCELAMENTO: Remarcacoes exigem antecedencia minima de 48h (abaixo de 48h perde-se o valor pago na reserva) e devem ser realizadas em ate 30 dias. Cancelamentos de data nao restituem o valor da reserva, ficando o valor como saldo/credito valido por 30 dias.",
       "CLAUSULA 7a - FORO: Fica eleito o foro da Comarca de Sao Paulo/SP para dirimir quaisquer duvidas oriundas deste instrumento."
     ];
@@ -1289,6 +1289,9 @@ function formatWhatsAppContractMessage(bookingData: any, pdfUrl?: string | null)
   const fmtBRL = (v: number) => `R$ ${v.toFixed(2).replace(".", ",")}`;
   const appUrl = (process.env.APP_URL || "https://trianguloestudio.online").replace(/\/$/, "");
 
+  const notesLine = String(bookingData.notes || "").trim();
+  const hasColoredBgNote = /Fundos Coloridos:/i.test(notesLine);
+
   const lines = [
     `📄 *CONTRATO DE LOCAÇÃO — #${bookingId}*`,
     `🔺 *Triângulo Estúdio Fotoclub* (CNPJ 17.351.213/0001-60)`,
@@ -1308,11 +1311,15 @@ function formatWhatsAppContractMessage(bookingData: any, pdfUrl?: string | null)
     `• Valor Total: *${fmtBRL(totalPrice)}*`,
     `• Sinal: ${fmtBRL(depositAmount)} (${depositPaid ? "✅ PAGO" : "⏳ Aguardando pagamento"})`,
     `• Saldo Restante: ${fmtBRL(remainingAmount)}`,
+    ...(notesLine ? [`• Obs./Adicionais: ${notesLine}`] : []),
     ``,
     `⚖️ *CLÁUSULAS ACEITAS NO AGENDAMENTO*`,
     `• *Pontualidade:* O horário conta rigorosamente a partir do horário agendado; atrasos não são descontados nem compensados.`,
     `• *Remarcação:* Antecedência mínima de 48h (abaixo disso perde-se o valor da reserva), dentro de 30 dias.`,
     `• *Cancelamento:* Não há restituição do valor da reserva; permanece como crédito válido por 30 dias.`,
+    ...(hasColoredBgNote
+      ? [`• *Fundos Coloridos:* Sujeira, rasgo ou dano em trecho maior que 1m gera adicional de R$ 50,00 por metro danificado.`]
+      : []),
     ``,
     ...(pdfUrl ? [`📎 *Baixar PDF Oficial do Contrato:*\n${pdfUrl}\n`] : []),
     `📲 *Gerenciar no App Admin:*\n${appUrl}/admin?tab=admin-bookings`,

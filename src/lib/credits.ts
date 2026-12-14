@@ -48,13 +48,27 @@ export interface StudioAddon {
   description: string;
 }
 
+export interface ColoredBackgroundOption {
+  id: string;
+  name: string;
+  hex: string;
+  price: number;
+  isFree: boolean;
+}
+
+export const COLORED_BACKGROUNDS: ColoredBackgroundOption[] = [
+  { id: "bg_cinza", name: "Cinza", hex: "#71717a", price: 0, isFree: true },
+  { id: "bg_preto", name: "Preto", hex: "#18181b", price: 0, isFree: true },
+  { id: "bg_rosa", name: "Rosa", hex: "#ec4899", price: 50, isFree: false },
+  { id: "bg_verde", name: "Verde", hex: "#16a34a", price: 50, isFree: false },
+  { id: "bg_amarelo", name: "Amarelo", hex: "#eab308", price: 50, isFree: false },
+  { id: "bg_marrom", name: "Marrom", hex: "#78350f", price: 50, isFree: false },
+];
+
+export const COLORED_BG_DAMAGE_RULE =
+  "Regra Adicional de Fundos Coloridos: em caso de sujeira, rasgo ou dano em trecho maior que 1 metro (1m), será cobrado o adicional de R$ 50,00 por metro danificado.";
+
 export const STUDIO_ADDONS: StudioAddon[] = [
-  {
-    id: "addon_colored_bg",
-    name: "Fundo Colorido Extra (Rolo)",
-    price: 50,
-    description: "Rolo de fundo infinito colorido (preto, cinza, bege, verde chroma ou cores sob consulta).",
-  },
   {
     id: "addon_cyclorama_paint",
     name: "Retoque / Pintura do Ciclorama Branco",
