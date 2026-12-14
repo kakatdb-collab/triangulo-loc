@@ -24,62 +24,46 @@ const urls: SitemapUrl[] = [
     lastmod: TODAY,
     changefreq: "daily",
     priority: 1.0,
-    title: "Estúdio Triângulo - Locação de Estúdio Fotográfico em São Paulo",
+    title: "Triângulo Estúdio — Estúdio Mais Barato e Completo no Centro de São Paulo (90m² em Prédio Histórico)",
     images: [
       {
-        loc: "https://triangulofotoclub.com.br/locacao/estudio/01-Escritorio.webp",
-        title: "Estúdio Triângulo Fotoclub - Fundo Infinito e Camarim"
+        loc: `${SITE_URL}/images/gallery/03-fundo-infinito.webp`,
+        title: "Triângulo Estúdio - Fundo Infinito em U e Iluminação Godox no Centro de São Paulo"
+      },
+      {
+        loc: `${SITE_URL}/images/gallery/11-quarto-vintage.webp`,
+        title: "Triângulo Estúdio - Quarto Cênico Vintage em Prédio Histórico no Largo do Paissandu"
+      },
+      {
+        loc: `${SITE_URL}/images/gallery/24-varanda-centro.webp`,
+        title: "Triângulo Estúdio - Varanda com Vista para o Centro de São Paulo"
+      },
+      {
+        loc: `${SITE_URL}/images/gallery/01-escritorio.webp`,
+        title: "Triângulo Estúdio - Cenários, Escritório, Banheiro e Copa com Privacidade Total"
       }
     ]
   },
   {
-    loc: `${SITE_URL}/#espacos`,
+    loc: `${SITE_URL}/estudio-para-clipes-centro-sp`,
     lastmod: TODAY,
     changefreq: "weekly",
     priority: 0.9,
-    title: "Espaços & Fundo Infinito - Estúdio Triângulo"
+    title: "Estúdio para Gravação de Clipes no Centro de São Paulo | Triângulo Estúdio"
   },
   {
-    loc: `${SITE_URL}/#agendamento`,
+    loc: `${SITE_URL}/estudio-fotografico-barato-centro-sp`,
     lastmod: TODAY,
-    changefreq: "daily",
+    changefreq: "weekly",
     priority: 0.9,
-    title: "Agendamento e Simulação de Locação Online"
+    title: "Estúdio Fotográfico Barato e Completo no Centro de São Paulo | Triângulo Estúdio"
   },
   {
-    loc: `${SITE_URL}/#planos`,
+    loc: `${SITE_URL}/coworking-fotografico-sao-paulo`,
     lastmod: TODAY,
     changefreq: "weekly",
     priority: 0.8,
-    title: "Planos de Membership & Coworking de Fotografia"
-  },
-  {
-    loc: `${SITE_URL}/#portfolio`,
-    lastmod: TODAY,
-    changefreq: "weekly",
-    priority: 0.8,
-    title: "Portfólio de Ensaios e Produções no Estúdio"
-  },
-  {
-    loc: `${SITE_URL}/#equipamentos`,
-    lastmod: TODAY,
-    changefreq: "weekly",
-    priority: 0.7,
-    title: "Equipamentos de Iluminação e Câmeras para Aluguel"
-  },
-  {
-    loc: `${SITE_URL}/#localizacao`,
-    lastmod: TODAY,
-    changefreq: "monthly",
-    priority: 0.7,
-    title: "Localização do Estúdio no Centro de São Paulo"
-  },
-  {
-    loc: `${SITE_URL}/#contato`,
-    lastmod: TODAY,
-    changefreq: "monthly",
-    priority: 0.7,
-    title: "Contato e WhatsApp - Estúdio Triângulo"
+    title: "Coworking Fotográfico no Centro de São Paulo | Triângulo Estúdio"
   }
 ];
 
@@ -137,9 +121,42 @@ function main() {
   fs.writeFileSync(outputPath, xmlContent, "utf8");
   console.log(`[SEO] Sitemap successfully generated at: ${outputPath}`);
 
-  // Also verify robots.txt
+  // Also keep AI-friendly robots.txt intact
   const robotsPath = path.join(publicDir, "robots.txt");
-  const robotsContent = `# robots.txt for https://trianguloestudio.online/\nUser-agent: *\nAllow: /\n\n# Sitemap URL for Google / Bing Search Console\nSitemap: https://trianguloestudio.online/sitemap.xml\n`;
+  const robotsContent = `# robots.txt for https://trianguloestudio.online/
+User-agent: *
+Allow: /
+
+# Allow AI Search Engine Crawlers (ChatGPT Search, Perplexity, Gemini, Claude, Apple)
+User-agent: GPTBot
+Allow: /
+
+User-agent: OAI-SearchBot
+Allow: /
+
+User-agent: ChatGPT-User
+Allow: /
+
+User-agent: PerplexityBot
+Allow: /
+
+User-agent: Google-Extended
+Allow: /
+
+User-agent: ClaudeBot
+Allow: /
+
+User-agent: Claude-Web
+Allow: /
+
+User-agent: Applebot-Extended
+Allow: /
+
+# Sitemap & LLMs discovery
+Sitemap: https://trianguloestudio.online/sitemap.xml
+# LLMs Text File for Generative AI Search Engines:
+# https://trianguloestudio.online/llms.txt
+`;
   fs.writeFileSync(robotsPath, robotsContent, "utf8");
   console.log(`[SEO] robots.txt successfully generated at: ${robotsPath}`);
 }

@@ -3,7 +3,7 @@
  * Fast caching, offline support, stale-while-revalidate strategy.
  */
 
-const CACHE_NAME = 'triangulo-estudio-pwa-v1';
+const CACHE_NAME = 'triangulo-estudio-pwa-v2';
 const STATIC_ASSETS = [
   '/',
   '/index.html',
@@ -48,8 +48,13 @@ self.addEventListener('fetch', (event) => {
 
   const url = new URL(event.request.url);
 
-  // Bypass API and Firebase live database endpoints
+  // Bypass localhost dev server, Vite modules, API, and Firebase live database endpoints
   if (
+    url.hostname === 'localhost' ||
+    url.hostname === '127.0.0.1' ||
+    url.pathname.startsWith('/@') ||
+    url.pathname.startsWith('/src/') ||
+    url.pathname.startsWith('/node_modules/') ||
     url.pathname.startsWith('/api/') || 
     url.hostname.includes('firestore') || 
     url.hostname.includes('firebase') ||
@@ -67,8 +72,8 @@ self.addEventListener('fetch', (event) => {
           caches.open(CACHE_NAME).then((cache) => cache.put(event.request, responseClone));
           return networkResponse;
         })
-        .catch(() => {
-          return caches.match('/index.html') || caches.match('/');
+        .catch(async () => {
+          return (await caches.match('/index.html')) || (await caches.match('/')) || new Response('Offline', { status: 503, statusText: 'Offline' });
         })
     );
     return;
@@ -86,7 +91,7 @@ self.addEventListener('fetch', (event) => {
           return networkResponse;
         })
         .catch(() => {
-          // Silent offline handle
+          return cachedResponse || new Response('', { status: 504, statusText: 'Offline' });
         });
 
       return cachedResponse || fetchPromise;

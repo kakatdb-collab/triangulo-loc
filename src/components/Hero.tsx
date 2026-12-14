@@ -10,6 +10,9 @@ import { motion, AnimatePresence } from "motion/react";
 import { ArrowDown, Play, Instagram, MapPin, Circle, ChevronLeft, ChevronRight } from "lucide-react";
 import { ASSETS } from "../data";
 import { db, doc, onSnapshot } from "../lib/firebase";
+import { buildResponsiveImageAttrs } from "../lib/imageOptimizer";
+import { WordRotate } from "./ui/WordRotate";
+import { AvatarCircles } from "./ui/AvatarCircles";
 
 // Helper function to concatenate classes cleanly
 function cn(...classes: (string | undefined | null | boolean)[]) {
@@ -199,21 +202,35 @@ export default function Hero() {
             {currentPhoto.mobileUrl && (
               <source media="(max-width: 768px)" srcSet={currentPhoto.mobileUrl} type="image/webp" />
             )}
-            {/* Desktop WebP source */}
-            <img
-              src={currentPhoto.url}
-              alt={currentPhoto.caption || "Triângulo Estúdio Fotoclub Banner"}
-              referrerPolicy="no-referrer"
-              fetchPriority="high"
-              className="w-full h-full object-cover opacity-75 filter brightness-90 saturate-[1.1] transition-all duration-1000"
-              onError={(e) => {
-                const target = e.currentTarget;
-                const fallback = "/images/gallery/03-fundo-infinito.webp";
-                if (target.src !== fallback) {
-                  target.src = fallback;
-                }
-              }}
-            />
+            {/* Desktop & Responsive WebP source */}
+            {(() => {
+              const heroAttrs = buildResponsiveImageAttrs(
+                currentPhoto.url,
+                currentPhoto.mobileUrl && currentPhoto.mobileUrl !== currentPhoto.url
+                  ? { mobileUrl: currentPhoto.mobileUrl, desktopUrl: currentPhoto.url }
+                  : undefined,
+                "100vw"
+              );
+              return (
+                <img
+                  src={heroAttrs.src}
+                  srcSet={heroAttrs.srcSet}
+                  sizes={heroAttrs.sizes}
+                  alt={currentPhoto.caption || "Triângulo Estúdio Fotoclub Banner"}
+                  referrerPolicy="no-referrer"
+                  fetchPriority="high"
+                  className="w-full h-full object-cover opacity-75 filter brightness-90 saturate-[1.1] transition-all duration-1000"
+                  onError={(e) => {
+                    const target = e.currentTarget;
+                    const fallback = "/images/gallery/03-fundo-infinito.webp";
+                    target.removeAttribute("srcset");
+                    if (target.src !== fallback) {
+                      target.src = fallback;
+                    }
+                  }}
+                />
+              );
+            })()}
           </motion.picture>
         </AnimatePresence>
 
@@ -332,16 +349,42 @@ export default function Hero() {
             </h1>
           </motion.div>
 
-          {/* Subtitle */}
-          <motion.p
+          {/* Subtitle + Dynamic WordRotate */}
+          <motion.div
             custom={2}
             variants={fadeUpVariants}
             initial="hidden"
             animate="visible"
-            className="text-zinc-300 font-sans text-sm sm:text-lg md:text-xl font-light tracking-wide max-w-2xl leading-relaxed mb-12"
+            className="flex flex-col items-center gap-4 mb-8"
           >
-            {heroData.description}
-          </motion.p>
+            <div className="inline-flex flex-wrap items-center justify-center gap-2 text-xs sm:text-sm font-mono uppercase tracking-[0.18em] text-zinc-300 bg-white/[0.04] border border-white/10 rounded-full px-4 py-1.5 backdrop-blur-sm">
+              <span className="text-zinc-400">90m² prontos para</span>
+              <WordRotate
+                words={[
+                  "Gravação de Clipes",
+                  "Ensaios Fotográficos",
+                  "Produção de Conteúdo",
+                  "Coworking Criativo",
+                ]}
+                className="text-brand-red font-bold"
+              />
+            </div>
+
+            <p className="text-zinc-300 font-sans text-sm sm:text-lg md:text-xl font-light tracking-wide max-w-2xl leading-relaxed">
+              {heroData.description}
+            </p>
+          </motion.div>
+
+          {/* Social Proof Avatar Circles */}
+          <motion.div
+            custom={2.5}
+            variants={fadeUpVariants}
+            initial="hidden"
+            animate="visible"
+            className="mb-8"
+          >
+            <AvatarCircles countLabel="+180 criadores" ratingLabel="4.9 no Google" />
+          </motion.div>
 
           {/* Buttons & Call to Actions */}
           <motion.div
@@ -354,7 +397,7 @@ export default function Hero() {
             {/* Primary Action Button */}
             <a
               href="#reservar"
-              className="group relative inline-flex items-center justify-center px-8 py-4 border border-white text-white font-mono text-xs font-bold uppercase tracking-[0.25em] transition-all duration-500 overflow-hidden rounded-sm hover:text-[#181818]"
+              className="btn-shimmer group relative inline-flex items-center justify-center px-8 py-4 border border-white text-white font-mono text-xs font-bold uppercase tracking-[0.25em] transition-all duration-500 overflow-hidden rounded-sm hover:text-[#181818]"
               id="btn-reservar-horario"
             >
               <span className="absolute inset-0 bg-white scale-x-0 group-hover:scale-x-100 origin-center transition-transform duration-500 ease-out z-0" />
@@ -367,7 +410,7 @@ export default function Hero() {
               className="group flex items-center gap-3 text-zinc-400 hover:text-white transition-colors duration-300 font-mono text-xs uppercase tracking-[0.2em] py-3 px-4"
             >
               <span className="relative flex items-center justify-center w-8 h-8 rounded-full border border-white/10 group-hover:border-white/30 transition-all duration-300">
-                <Play size={10} className="text-zinc-300 fill-zinc-300 group-hover:text-white" />
+                <Play size={10} strokeWidth={1.75} aria-hidden="true" className="text-zinc-300 fill-zinc-300 group-hover:text-white shrink-0" />
               </span>
               {heroData.btnSecondary}
             </a>
@@ -388,8 +431,9 @@ export default function Hero() {
             onClick={() => setActiveSlide((prev) => (prev - 1 + heroData.heroPhotos.length) % heroData.heroPhotos.length)}
             className="absolute left-3 md:left-6 top-1/2 -translate-y-1/2 z-20 w-10 h-10 md:w-12 md:h-12 rounded-full bg-black/40 hover:bg-brand-red border border-white/20 text-white flex items-center justify-center transition-all cursor-pointer backdrop-blur-md hover:scale-110 shadow-lg group"
             title="Foto Anterior do Banner"
+            aria-label="Foto anterior do banner"
           >
-            <ChevronLeft size={20} className="group-hover:-translate-x-0.5 transition-transform" />
+            <ChevronLeft size={20} strokeWidth={1.75} aria-hidden="true" className="group-hover:-translate-x-0.5 transition-transform shrink-0" />
           </button>
 
           <button
@@ -397,8 +441,9 @@ export default function Hero() {
             onClick={() => setActiveSlide((prev) => (prev + 1) % heroData.heroPhotos.length)}
             className="absolute right-3 md:right-6 top-1/2 -translate-y-1/2 z-20 w-10 h-10 md:w-12 md:h-12 rounded-full bg-black/40 hover:bg-brand-red border border-white/20 text-white flex items-center justify-center transition-all cursor-pointer backdrop-blur-md hover:scale-110 shadow-lg group"
             title="Próxima Foto do Banner"
+            aria-label="Próxima foto do banner"
           >
-            <ChevronRight size={20} className="group-hover:translate-x-0.5 transition-transform" />
+            <ChevronRight size={20} strokeWidth={1.75} aria-hidden="true" className="group-hover:translate-x-0.5 transition-transform shrink-0" />
           </button>
 
           {/* Carousel Dot Indicators & Active Caption Badge */}
@@ -421,9 +466,10 @@ export default function Hero() {
                       : "w-1.5 bg-white/30 hover:bg-white/60"
                   )}
                   title={`Ir para foto ${idx + 1}`}
+                  aria-label={`Ir para foto ${idx + 1} do banner`}
                 />
               ))}
-              <span className="text-[10px] font-mono text-zinc-400 ml-1">
+              <span className="text-[10px] font-mono tabular-nums text-zinc-400 ml-1">
                 {activeSlide + 1}/{heroData.heroPhotos.length}
               </span>
             </div>
@@ -432,15 +478,17 @@ export default function Hero() {
       )}
 
       {/* Scroll indicator */}
-      <div
+      <button
+        type="button"
+        aria-label="Deslizar para a seção O Conceito"
         className="absolute bottom-10 left-1/2 -translate-x-1/2 z-10 flex flex-col items-center gap-2 cursor-pointer select-none group animate-slow-fade-in [animation-delay:1000ms] opacity-0 [animation-fill-mode:forwards]"
         onClick={() => document.getElementById("conceito")?.scrollIntoView({ behavior: "smooth" })}
       >
         <span className="text-[10px] font-mono uppercase tracking-[0.3em] text-zinc-500 group-hover:text-zinc-300 transition-colors">
           Deslizar
         </span>
-        <ArrowDown size={14} className="text-zinc-500 group-hover:text-white transition-colors animate-bounce" />
-      </div>
+        <ArrowDown size={14} strokeWidth={1.75} aria-hidden="true" className="text-zinc-500 group-hover:text-white transition-colors animate-bounce shrink-0" />
+      </button>
     </section>
   );
 }

@@ -18,6 +18,7 @@ import {
 } from "lucide-react";
 import { STUDIO_SPACES, ASSETS } from "../data";
 import { db, collection, doc, onSnapshot } from "../lib/firebase";
+import { buildResponsiveImageAttrs } from "../lib/imageOptimizer";
 
 interface SpacesProps {
   onSelectSpace: (spaceId: string) => void;
@@ -140,25 +141,26 @@ export const DEFAULT_PRISMA_PHOTOS = [
 
 export default function Spaces({ onSelectSpace }: SpacesProps) {
   const [activePhotoIdx, setActivePhotoIdx] = useState(0);
+  const [activeEnvFilter, setActiveEnvFilter] = useState<string>("Todos");
 
   const [spaceInfo, setSpaceInfo] = useState({
     headerBadge: "Nosso Espaço",
     headerDesc: "Um estúdio completo, flexível e totalmente equipado no coração de São Paulo. Conheça cada detalhe através da nossa galeria exclusiva.",
     id: "prisma",
     name: "Triângulo Estúdio",
-    subtitle: "O infinito branco e iluminação profissional",
-    description: "Equipado com um ciclorama(fundo infinito) de madeira branco em 'U', pé direito de 3m, Largura 3M, Profundidade 3M e mais 3 metros de recuo, trás ainda uma estrutura aérea de trilhos para iluminação. Perfeito para editoriais de moda, campanhas publicitárias de grande porte, videoclipes e produções que necessitam de fundo infinito ou iluminação técnica avançada.",
+    subtitle: "90m² em prédio histórico • Fundo infinito e quarto cênico",
+    description: "Estúdio completo de 90m² em prédio histórico no centro de São Paulo, com privacidade total para fotos, gravação de clipes e produção de conteúdo. Equipado com ciclorama (fundo infinito) de madeira branco em 'U' (pé direito 3m, largura 3m, profundidade 3m e 3m de recuo), trilhos aéreos para iluminação, quarto cênico vintage, varanda, banheiro e copa.",
     hourlyRate: 100,
-    halfDayRate: 400,
+    halfDayRate: 350,
     fullDayRate: 700,
     capacity: 15,
     area: "90m²",
     features: [
-      "Trilhos aéreos",
-      "3 Tochas de estudio Godox com modificadores.",
-      "Cortinas Blackout",
-      "Copa",
-      "Camarim (usando o ambiente do quarto cencio como camarim).",
+      "Trilhos aéreos pantográficos",
+      "3 Tochas de estúdio Godox com modificadores",
+      "Fundo infinito em U + Cortinas Blackout",
+      "Quarto cênico, cenários vintage e varanda",
+      "Banheiro privativo, copa e privacidade total nas sessões",
     ],
     manualUrl: "https://triangulofotoclub.com.br/locacao/estudio/pdf%20locac%CC%A7a%CC%83o.pdf",
     manualTitle: "Baixe nosso Manual",
@@ -215,16 +217,32 @@ export default function Spaces({ onSelectSpace }: SpacesProps) {
     };
   }, []);
 
-  const totalPhotos = photos.length > 0 ? photos.length : 1;
-  const currentPhotoIdx = activePhotoIdx < photos.length ? activePhotoIdx : 0;
-  const currentPhoto = photos[currentPhotoIdx] || DEFAULT_PRISMA_PHOTOS[0];
+  const classifyPhoto = (photo: { url: string; caption: string }): string => {
+    const text = `${photo.caption || ""} ${photo.url || ""}`.toLowerCase();
+    if (text.includes("fundo") || text.includes("ciclorama") || text.includes("infinito")) return "Fundo Infinito";
+    if (text.includes("quarto") || text.includes("cama") || text.includes("penteadeira")) return "Quarto Cênico";
+    if (text.includes("varanda") || text.includes("viaduto") || text.includes("rede")) return "Varanda & Vista";
+    if (text.includes("tocha") || text.includes("godox") || text.includes("grua") || text.includes("acessorio") || text.includes("acessório")) return "Equipamentos";
+    if (text.includes("escritorio") || text.includes("escritório")) return "Escritório";
+    return "Cenários Vintage";
+  };
+
+  const envCategories = ["Todos", "Fundo Infinito", "Quarto Cênico", "Cenários Vintage", "Varanda & Vista", "Equipamentos", "Escritório"];
+  const filteredPhotos = activeEnvFilter === "Todos"
+    ? photos
+    : photos.filter((p) => classifyPhoto(p) === activeEnvFilter);
+  const displayPhotos = filteredPhotos.length > 0 ? filteredPhotos : photos;
+
+  const totalPhotos = displayPhotos.length > 0 ? displayPhotos.length : 1;
+  const currentPhotoIdx = activePhotoIdx < displayPhotos.length ? activePhotoIdx : 0;
+  const currentPhoto = displayPhotos[currentPhotoIdx] || DEFAULT_PRISMA_PHOTOS[0];
 
   return (
-    <section id="espacos" className="py-24 bg-stone-900 text-white relative">
+    <section id="espacos" className="py-24 bg-stone-900 text-white relative scroll-mt-24">
       <div className="max-w-7xl mx-auto px-6">
         
         {/* Section Header */}
-        <div className="flex flex-col md:flex-row md:items-end justify-between mb-16">
+        <div className="flex flex-col md:flex-row md:items-end justify-between mb-8">
           <div>
             <div className="flex items-center gap-3 mb-4">
               <span className="w-8 h-[2px] bg-brand-red block" />
@@ -241,6 +259,48 @@ export default function Spaces({ onSelectSpace }: SpacesProps) {
           </p>
         </div>
 
+        {/* Visual Floorplan / Technical Dimensions Strip */}
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5 mb-8">
+          {[
+            { label: "Área Exclusiva", value: "90m² • Prédio Histórico" },
+            { label: "Ciclorama em U", value: "3m × 3m + 3m recuo" },
+            { label: "Pé Direito", value: "3 metros + Trilhos" },
+            { label: "Ambientes", value: "Quarto Cênico & Varanda" },
+            { label: "Conforto", value: "Privacidade, Banheiro e Copa" },
+          ].map((spec) => (
+            <div key={spec.label} className="bg-stone-950/90 border border-white/10 rounded-lg px-3.5 py-2.5">
+              <span className="text-[9px] font-mono uppercase tracking-wider text-zinc-500 block">{spec.label}</span>
+              <span className="text-xs font-semibold text-zinc-100 block mt-0.5">{spec.value}</span>
+            </div>
+          ))}
+        </div>
+
+        {/* Environment Filter Pills */}
+        <div className="flex items-center gap-2 overflow-x-auto pb-3 mb-6 scrollbar-none">
+          {envCategories.map((cat) => {
+            const count = cat === "Todos" ? photos.length : photos.filter((p) => classifyPhoto(p) === cat).length;
+            if (cat !== "Todos" && count === 0) return null;
+            const active = activeEnvFilter === cat;
+            return (
+              <button
+                key={cat}
+                type="button"
+                onClick={() => {
+                  setActiveEnvFilter(cat);
+                  setActivePhotoIdx(0);
+                }}
+                className={`px-3.5 py-1.5 rounded-full text-xs font-mono whitespace-nowrap shrink-0 transition-all cursor-pointer border ${
+                  active
+                    ? "bg-brand-red text-white border-brand-red font-bold shadow-sm"
+                    : "bg-stone-950 text-zinc-400 border-white/10 hover:text-white hover:border-white/25"
+                }`}
+              >
+                {cat} <span className="opacity-75">({count})</span>
+              </button>
+            );
+          })}
+        </div>
+
         {/* Studio Content Grid: Split Screen */}
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-12 items-stretch" id="prisma-studio-layout">
           
@@ -250,25 +310,37 @@ export default function Spaces({ onSelectSpace }: SpacesProps) {
             {/* Main Active Image View Box */}
             <div className="relative aspect-[3/2] sm:aspect-[16/10] bg-stone-950 rounded border border-white/5 overflow-hidden group shadow-2xl flex-grow">
               <AnimatePresence mode="wait">
-                <motion.img
-                  key={currentPhotoIdx}
-                  src={currentPhoto.url}
-                  alt={currentPhoto.caption || "Foto do estúdio"}
-                  initial={{ opacity: 0, scale: 1.02 }}
-                  animate={{ opacity: 1, scale: 1 }}
-                  exit={{ opacity: 0 }}
-                  transition={{ duration: 0.4 }}
-                  referrerPolicy="no-referrer"
-                  decoding="async"
-                  className="w-full h-full object-cover"
-                  onError={(e) => {
-                    const target = e.currentTarget;
-                    const fallback = DEFAULT_PRISMA_PHOTOS[currentPhotoIdx]?.url || "/images/gallery/01-escritorio.webp";
-                    if (target.src !== fallback) {
-                      target.src = fallback;
-                    }
-                  }}
-                />
+                {(() => {
+                  const mainImgAttrs = buildResponsiveImageAttrs(
+                    currentPhoto.url,
+                    undefined,
+                    "(max-width: 768px) 100vw, (max-width: 1280px) 60vw, 760px"
+                  );
+                  return (
+                    <motion.img
+                      key={currentPhotoIdx}
+                      src={mainImgAttrs.src}
+                      srcSet={mainImgAttrs.srcSet}
+                      sizes={mainImgAttrs.sizes}
+                      alt={currentPhoto.caption || "Foto do estúdio"}
+                      initial={{ opacity: 0, scale: 1.02 }}
+                      animate={{ opacity: 1, scale: 1 }}
+                      exit={{ opacity: 0 }}
+                      transition={{ duration: 0.4 }}
+                      referrerPolicy="no-referrer"
+                      decoding="async"
+                      className="w-full h-full object-cover"
+                      onError={(e) => {
+                        const target = e.currentTarget;
+                        const fallback = DEFAULT_PRISMA_PHOTOS[currentPhotoIdx]?.url || "/images/gallery/01-escritorio.webp";
+                        target.removeAttribute("srcset");
+                        if (target.src !== fallback) {
+                          target.src = fallback;
+                        }
+                      }}
+                    />
+                  );
+                })()}
               </AnimatePresence>
               
               {/* Left and Right Navigation Chevrons */}
@@ -326,7 +398,7 @@ export default function Spaces({ onSelectSpace }: SpacesProps) {
 
             {/* Thumbnail Navigation Row - Horizontal snap scroll with scrollbar customization */}
             <div className="flex gap-2 sm:gap-2.5 overflow-x-auto pb-3 pt-1 scrollbar-thin scrollbar-thumb-zinc-700 scrollbar-track-stone-900 scrollbar-thumb-rounded-full snap-x" id="gallery-navigation-thumbnails">
-              {photos.map((photo, index) => (
+              {displayPhotos.map((photo, index) => (
                 <button
                   key={index}
                   onClick={() => setActivePhotoIdx(index)}
@@ -336,21 +408,29 @@ export default function Spaces({ onSelectSpace }: SpacesProps) {
                       : "border-white/5 hover:border-white/20 filter brightness-75 hover:brightness-100"
                   }`}
                 >
-                  <img
-                    src={photo.url}
-                    alt={photo.caption || `Thumbnail ${index + 1}`}
-                    loading="lazy"
-                    decoding="async"
-                    referrerPolicy="no-referrer"
-                    className="w-full h-full object-cover"
-                    onError={(e) => {
-                      const target = e.currentTarget;
-                      const fallback = DEFAULT_PRISMA_PHOTOS[index]?.url || "/images/gallery/01-escritorio.webp";
-                      if (target.src !== fallback) {
-                        target.src = fallback;
-                      }
-                    }}
-                  />
+                  {(() => {
+                    const thumbAttrs = buildResponsiveImageAttrs(photo.url, undefined, "80px");
+                    return (
+                      <img
+                        src={thumbAttrs.src}
+                        srcSet={thumbAttrs.srcSet}
+                        sizes={thumbAttrs.sizes}
+                        alt={photo.caption || `Thumbnail ${index + 1}`}
+                        loading="lazy"
+                        decoding="async"
+                        referrerPolicy="no-referrer"
+                        className="w-full h-full object-cover"
+                        onError={(e) => {
+                          const target = e.currentTarget;
+                          const fallback = DEFAULT_PRISMA_PHOTOS[index]?.url || "/images/gallery/01-escritorio.webp";
+                          target.removeAttribute("srcset");
+                          if (target.src !== fallback) {
+                            target.src = fallback;
+                          }
+                        }}
+                      />
+                    );
+                  })()}
                   {currentPhotoIdx === index && (
                     <div className="absolute inset-0 bg-[#d93838]/10 flex items-center justify-center">
                       <div className="w-1.5 h-1.5 rounded-full bg-[#d93838]" />
@@ -429,10 +509,12 @@ export default function Spaces({ onSelectSpace }: SpacesProps) {
                 <div className="flex flex-col sm:flex-row items-center sm:items-stretch justify-between gap-4">
                   <div className="text-center sm:text-left">
                     <span className="text-[9px] font-mono uppercase text-zinc-500 block">
-                      Valores Especiais
+                      Valores Especiais com Desconto
                     </span>
-                    <span className="text-[11px] text-zinc-300 font-medium font-mono">
-                      4h: R$ {spaceInfo.halfDayRate} | 8h: R$ {spaceInfo.fullDayRate}
+                    <span className="text-[11px] text-zinc-300 font-medium font-mono block">
+                      4h: <span className="line-through text-zinc-500">R$ 400</span>{" "}
+                      <span className="text-emerald-400 font-bold">R$ {spaceInfo.halfDayRate}</span>{" "}
+                      <span className="text-[10px] text-emerald-400">(-R$ 50)</span> | 8h: R$ {spaceInfo.fullDayRate}
                     </span>
                     <div className="text-lg font-bold text-white mt-1">
                       R$ {spaceInfo.hourlyRate} <span className="text-xs font-mono text-zinc-500">/ hora</span>

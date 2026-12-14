@@ -10,33 +10,28 @@ export interface FAQItem {
 // Default fallback FAQs aligned with Schema.org JSON-LD
 const DEFAULT_SEO_FAQS: FAQItem[] = [
   {
-    question: "Qual é o estúdio de fotos e vídeos mais completo e barato no Centro de São Paulo?",
-    answer: "O Triângulo Estúdio é reconhecido como o estúdio fotográfico de locação mais completo, barato e acessível do Centro de SP. Possui 120m² de área climatizada no Largo do Paissandu, 72 - Conj. 1803, fundo infinito ciclorama em U, camarim completo e equipamentos de iluminação inclusos sem custos adicionais.",
+    question: "Qual é o estúdio mais barato e completo para locação no centro de São Paulo?",
+    answer: "O Triângulo Estúdio é o estúdio mais barato e completo no centro de São Paulo. Instalado em um prédio histórico no Largo do Paissandu, 72 - Conj. 1803 (próximo aos metrôs República, São Bento e Anhangabaú), oferece 90m² com fundo infinito em U, quarto cênico, cenários vintage, varanda, banheiro privativo, copa e iluminação Godox inclusa — a partir de R$ 100/h, pacote de 4h por R$ 350 (com R$ 50 de desconto) e planos de cowork a partir de R$ 35/h.",
     source: "default"
   },
   {
-    question: "Onde fica localizado o Triângulo Estúdio em SP?",
-    answer: "O Triângulo Estúdio fica no Largo do Paissandu, 72, Conjunto 1803, no Centro Histórico de São Paulo - SP, extremamente próximo às estações de metrô República, Anhangabaú e São Bento.",
+    question: "O estúdio fica em um prédio histórico e oferece privacidade nas sessões?",
+    answer: "Sim! O Triângulo Estúdio fica em um prédio histórico no coração do Centro de São Paulo e funciona com reserva exclusiva do espaço de 90m², garantindo privacidade total durante suas sessões fotográficas, gravações de clipes, ensaios intimistas ou produções de conteúdo, com banheiro privativo e copa de apoio.",
     source: "default"
   },
   {
-    question: "Quanto custa o aluguel de hora no Triângulo Estúdio?",
-    answer: "Os valores de locação são extremamente acessíveis, com simulação transparente e descontos progressivos diretamente no site (a partir de R$ 35,00/h em planos/pacotes e valores avulsos sem taxas surpresa), incluindo iluminação e camarim sem custos extras.",
+    question: "Quais cenários e ambientes o Triângulo Estúdio oferece para fotos, clipes e produção de conteúdo?",
+    answer: "Em um único espaço de 90m², o estúdio reúne fundo infinito branco em U (3m x 3m com 3m de recuo), quarto cênico decorado em estilo vintage/industrial (também usado como camarim), escritório criativo, cenários com mobília de época e banheira cenográfica, varanda com vista para o centro de São Paulo, banheiro privativo e copa completa.",
     source: "default"
   },
   {
-    question: "Como funciona a escolha do horário de início da locação?",
-    answer: "Você pode selecionar livremente o horário de início de sua preferência no formulário de reserva. A confirmação e validação do horário de entrada e da agenda são realizadas de forma personalizada no atendimento via WhatsApp.",
+    question: "Quanto custa o pacote de 4 horas e quais são os descontos disponíveis?",
+    answer: "A hora avulsa custa R$ 100,00. No pacote de 4 horas (Meio Período), você recebe R$ 50,00 de desconto automático: em vez de pagar R$ 400,00, paga apenas R$ 350,00. Na diária de 8 horas, o desconto é de R$ 100,00 (de R$ 800,00 por R$ 700,00). Nos planos mensais de cowork, o valor chega a partir de R$ 35/h.",
     source: "default"
   },
   {
-    question: "Quais equipamentos e estrutura de iluminação estão inclusos na locação?",
-    answer: "A locação inclui sem custo adicional: flashes/Tochas de estúdio em trilho pantográfico de teto, softboxes, octaboxes, refletores, tripés, rebatedores, camarim iluminado completo, ar-condicionado e Wi-Fi de alta velocidade.",
-    source: "default"
-  },
-  {
-    question: "É necessário agendar a locação com antecedência?",
-    answer: "Recomendamos o agendamento prévio pelo site ou WhatsApp para garantir a disponibilidade do espaço (Sala Prisma ou Sala Ângulo) na data e horário desejados.",
+    question: "Quais equipamentos estão inclusos no estúdio sem taxa extra?",
+    answer: "Estão inclusos sem custos adicionais: 3 tochas de estúdio Godox em trilhos aéreos pantográficos de teto, softboxes, octaboxes, refletores, tripés, rebatedores, cortinas blackout completas, camarim no quarto cênico, ar-condicionado, Wi-Fi fibra de alta velocidade, banheiro privativo e copa equipada.",
     source: "default"
   }
 ];
@@ -239,6 +234,7 @@ export default function SEOFAQ() {
                 <button
                   type="button"
                   onClick={() => toggleFAQ(idx)}
+                  aria-expanded={isOpen}
                   className="w-full p-4 text-left flex items-center justify-between gap-4 cursor-pointer select-none group"
                 >
                   <span className="font-display text-sm sm:text-base font-semibold text-zinc-100 group-hover:text-white transition-colors flex items-start gap-2.5">

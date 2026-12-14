@@ -118,9 +118,13 @@ export async function uploadFileToStorage(file: File, pathFolder = "uploads"): P
 
   // 3. Persist to Firestore database via /api/admin/upload-photo
   try {
+    const idToken = await auth.currentUser?.getIdToken().catch(() => undefined);
     const res = await fetch("/api/admin/upload-photo", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
+      },
       body: JSON.stringify({
         imageBase64: dataUrl,
         filename: file.name
@@ -208,16 +212,7 @@ export function handleFirestoreError(error: unknown, operationType: OperationTyp
   console.error('Firestore Error: ', JSON.stringify(errInfo));
 }
 
-// Validate database connection as mandated by skill
-async function testConnection() {
-  try {
-    // Attempt connection check silently
-    await getDoc(doc(db, "test", "connection"));
-  } catch {
-    // Ignore initial network lag or offline status
-  }
-}
-testConnection();
+// Removed spurious startup read to test/connection (reduces unnecessary Firestore reads)
 
 export function cleanFirestoreData(data: any): any {
   if (data === null || typeof data !== 'object') {

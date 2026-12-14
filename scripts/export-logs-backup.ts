@@ -11,9 +11,9 @@ import path from "path";
 import { Storage } from "@google-cloud/storage";
 import { initializeApp as initAdminApp, getApps } from "firebase-admin/app";
 import { getFirestore as getAdminFirestore } from "firebase-admin/firestore";
-import { initializeApp as initClientApp } from "firebase/app";
+import { initializeApp as initClientApp, getApps as getClientApps } from "firebase/app";
 import { getFirestore as getClientFirestore, collection, getDocs, query, orderBy } from "firebase/firestore";
-import firebaseConfig from "../firebase-applet-config.json" assert { type: "json" };
+import firebaseConfig from "../firebase-applet-config.json" with { type: "json" };
 
 export interface BackupStructure {
   exportedAt: string;
@@ -53,9 +53,9 @@ try {
 async function fetchCollectionData(colName: string, orderField?: string): Promise<any[]> {
   const items: any[] = [];
 
-  // Try Client SDK first as rules allow audit reads
+  // Try Client SDK first
   try {
-    const clientApp = initClientApp(firebaseConfig);
+    const clientApp = getClientApps().length === 0 ? initClientApp(firebaseConfig) : getClientApps()[0]!;
     const clientDb = firebaseConfig.firestoreDatabaseId
       ? getClientFirestore(clientApp, firebaseConfig.firestoreDatabaseId)
       : getClientFirestore(clientApp);
@@ -157,10 +157,12 @@ export async function runLogsBackup(): Promise<{ filepath: string; backupData: B
     },
   };
 
+  const latestPath = path.join(backupDir, "latest_logs_backup.json");
+  fs.writeFileSync(filepath, JSON.stringify(backupData, null, 2), "utf8");
+
   const cloudStatus = await uploadToCloudStorage(filepath, filename);
   backupData.cloudStorageStatus = cloudStatus;
 
-  const latestPath = path.join(backupDir, "latest_logs_backup.json");
   fs.writeFileSync(filepath, JSON.stringify(backupData, null, 2), "utf8");
   fs.writeFileSync(latestPath, JSON.stringify(backupData, null, 2), "utf8");
 

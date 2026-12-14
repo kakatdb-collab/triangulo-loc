@@ -48,10 +48,19 @@ export function getCachedVitals(): VitalMetricLog[] {
 
 async function sendMetricToFirestore(log: VitalMetricLog) {
   vitalsCache.push(log);
+  // Avoid excessive Firestore writes: only persist core Web Vitals once per session
+  const CORE_METRICS = new Set(["LCP", "CLS", "INP", "FCP", "TTFB"]);
+  if (!CORE_METRICS.has(log.metricName)) return;
   try {
+    const dedupeKey = `vital_logged_${log.metricName}`;
+    if (typeof sessionStorage !== "undefined" && sessionStorage.getItem(dedupeKey)) {
+      return;
+    }
+    if (typeof sessionStorage !== "undefined") {
+      sessionStorage.setItem(dedupeKey, "1");
+    }
     const newDocRef = doc(collection(db, "vitals_logs"));
     await setDoc(newDocRef, cleanFirestoreData(log), { merge: true });
-    console.log(`[WEB VITALS MONITOR] Logged ${log.metricName}: ${log.value}${log.unit} (${log.rating.toUpperCase()})`);
   } catch (err) {
     // Silent fail if permissions or offline
   }

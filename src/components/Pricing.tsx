@@ -1,5 +1,10 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
 import React, { useState, useEffect } from "react";
-import { X, CreditCard, RefreshCw } from "lucide-react";
+import { X, CreditCard, RefreshCw, Check, Sparkles } from "lucide-react";
 import { db, collection, onSnapshot } from "../lib/firebase";
 
 const DEFAULT_PLANS = [
@@ -12,8 +17,8 @@ const DEFAULT_PLANS = [
       "Segunda a Domingo das 9hrs às 22hrs",
       "5% em Workshop",
       "Fundo Colorido",
-      "Iluminação pra vídeo"
-    ]
+      "Iluminação pra vídeo",
+    ],
   },
   {
     id: "professional",
@@ -24,8 +29,8 @@ const DEFAULT_PLANS = [
       "20 hrs uso de escritório (Horário comercial)",
       "10% em Workshop",
       "Fundo Colorido",
-      "Iluminação pra video"
-    ]
+      "Iluminação pra vídeo",
+    ],
   },
   {
     id: "elite",
@@ -36,9 +41,9 @@ const DEFAULT_PLANS = [
       "36hrs escritório (horário comercial)",
       "20% em Workshops",
       "Fundo colorido",
-      "Iluminação pra vídeo"
-    ]
-  }
+      "Iluminação pra vídeo",
+    ],
+  },
 ];
 
 export default function Pricing() {
@@ -54,15 +59,14 @@ export default function Pricing() {
     const unsub = onSnapshot(collection(db, "cowork_plans"), (snap) => {
       if (!snap.empty) {
         const list: any[] = [];
-        snap.forEach((doc) => list.push({ id: doc.id, ...doc.data() }));
+        snap.forEach((d) => list.push({ id: d.id, ...d.data() }));
         if (list.length > 0) setPlans(list);
       }
     });
     return () => unsub();
   }, []);
 
-  // Retrieve user details from localStorage if present
-  React.useEffect(() => {
+  useEffect(() => {
     try {
       const stored = localStorage.getItem("triangulo_user");
       if (stored) {
@@ -88,7 +92,7 @@ export default function Pricing() {
         body: JSON.stringify({
           planId: selectedPlan.id,
           cycleMonths: cycle,
-          amount: selectedPlan.price, // Start subscription with first installment payment
+          amount: selectedPlan.price,
           clientName: name,
           clientEmail: email,
           clientPhone: phone,
@@ -97,7 +101,6 @@ export default function Pricing() {
 
       const data = await res.json();
       if (data.success && data.checkoutUrl) {
-        // Redirect directly to secure InfinitePay Checkout Link!
         window.location.href = data.checkoutUrl;
       } else {
         alert("Erro ao processar assinatura InfinitePay: " + (data.error || "Tente novamente."));
@@ -111,284 +114,137 @@ export default function Pricing() {
   };
 
   return (
-    <section id="planos" className="pricing-section">
-      <style>{`
-        /* Scoped styles specifically for pricing section to match exact instructions */
-        .pricing-section {
-          background-color: #1a1a1d;
-          font-family: 'Segoe UI', 'Roboto', 'Inter', sans-serif;
-          color: #f3f4f6;
-          padding: 5rem 1.5rem;
-          display: flex;
-          flex-direction: column;
-          align-items: center;
-          justify-content: center;
-          width: 100%;
-        }
-
-        .pricing-container {
-          max-width: 1200px;
-          width: 100%;
-          margin: 0 auto;
-        }
-
-        /* Introduction Box */
-        .intro-box {
-          background-color: rgba(34, 34, 37, 0.5);
-          border-left: 4px solid #ff5757;
-          border-radius: 4px;
-          padding: 1.5rem 2rem;
-          margin-bottom: 4rem;
-          max-width: 800px;
-          margin-left: auto;
-          margin-right: auto;
-          text-align: left;
-          box-shadow: 0 4px 20px rgba(0, 0, 0, 0.2);
-        }
-
-        .intro-text {
-          font-size: 1rem;
-          line-height: 1.6;
-          color: #d1d5db;
-          margin: 0;
-        }
-
-        .highlight-price {
-          color: #ff5757;
-          font-weight: 700;
-        }
-
-        /* Pricing Title */
-        .pricing-header {
-          text-align: center;
-          margin-bottom: 3rem;
-        }
-
-        .pricing-title {
-          font-size: 2.25rem;
-          font-weight: 800;
-          color: #ffffff;
-          margin-bottom: 0.5rem;
-          tracking-wide: 0.05em;
-          letter-spacing: 0.05em;
-          text-transform: uppercase;
-        }
-
-        .pricing-subtitle {
-          color: #9ca3af;
-          font-size: 1rem;
-          letter-spacing: 0.1em;
-          text-transform: uppercase;
-        }
-
-        /* Grid / Flex Layout */
-        .cards-grid {
-          display: grid;
-          grid-template-columns: repeat(1, minmax(0, 1fr));
-          gap: 2rem;
-          width: 100%;
-        }
-
-        @media (min-width: 768px) {
-          .cards-grid {
-            grid-template-columns: repeat(3, minmax(0, 1fr));
-          }
-        }
-
-        /* Pricing Card */
-        .pricing-card {
-          background-color: #222225;
-          border-radius: 8px;
-          padding: 2.5rem 2rem;
-          display: flex;
-          flex-direction: column;
-          justify-content: space-between;
-          text-align: center;
-          box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.1), 0 2px 4px -1px rgba(0, 0, 0, 0.06);
-          position: relative;
-          transition: transform 0.4s cubic-bezier(0.16, 1, 0.3, 1), 
-                      box-shadow 0.4s cubic-bezier(0.16, 1, 0.3, 1), 
-                      border-color 0.4s cubic-bezier(0.16, 1, 0.3, 1);
-          border-bottom: 3px solid transparent;
-        }
-
-        /* Hover on Card */
-        .pricing-card:hover {
-          transform: translateY(-10px);
-          box-shadow: 0 20px 30px rgba(255, 87, 87, 0.12);
-          border-bottom: 3px solid #ff5757;
-        }
-
-        /* Card Header */
-        .card-header-block {
-          margin-bottom: 2rem;
-        }
-
-        .plan-name {
-          color: #ff5757;
-          font-size: 1.15rem;
-          font-weight: 700;
-          text-transform: uppercase;
-          letter-spacing: 0.1em;
-          margin-bottom: 1rem;
-        }
-
-        .price-block {
-          display: flex;
-          align-items: baseline;
-          justify-content: center;
-          color: #ffffff;
-        }
-
-        .currency {
-          font-size: 1.25rem;
-          font-weight: 500;
-          margin-right: 0.25rem;
-          color: #9ca3af;
-        }
-
-        .price-number {
-          font-size: 3.5rem;
-          font-weight: 800;
-          line-height: 1;
-        }
-
-        .period {
-          font-size: 0.875rem;
-          font-style: italic;
-          color: #9ca3af;
-          margin-left: 0.25rem;
-        }
-
-        /* Card Body (Benefits list) */
-        .benefits-list {
-          list-style: none;
-          padding: 0;
-          margin: 0 0 2.5rem 0;
-          display: flex;
-          flex-direction: column;
-        }
-
-        .benefit-item {
-          color: #d1d5db;
-          font-size: 0.95rem;
-          padding: 0.85rem 0.5rem;
-          border-bottom: 1px solid rgba(255, 255, 255, 0.05);
-          transition: background-color 0.3s ease;
-        }
-
-        .benefit-item:last-child {
-          border-bottom: none;
-        }
-
-        /* Hover on list items */
-        .benefit-item:hover {
-          background-color: rgba(255, 255, 255, 0.03);
-          color: #ffffff;
-        }
-
-        /* Card Footer (Button) */
-        .enter-btn {
-          background-color: #ff5757;
-          color: #ffffff;
-          font-weight: 700;
-          font-size: 0.9rem;
-          letter-spacing: 0.15em;
-          padding: 1rem 2rem;
-          border-radius: 4px;
-          border: none;
-          width: 100%;
-          cursor: pointer;
-          transition: transform 0.3s cubic-bezier(0.16, 1, 0.3, 1), 
-                      background-color 0.3s ease;
-        }
-
-        /* Hover on Enter Button */
-        .enter-btn:hover {
-          transform: scale(1.05);
-          background-color: #e04545;
-        }
-
-        .enter-btn:active {
-          transform: scale(0.98);
-        }
-      `}</style>
-
-      <div className="pricing-container">
-        {/* Title of Pricing Section */}
-        <div className="pricing-header">
-          <h2 className="pricing-title">Planos de Coworking</h2>
-          <p className="pricing-subtitle">O estúdio de locação mais barato do Centro de SP com infraestrutura premium, a passos do metrô</p>
-        </div>
-
-        {/* Introduction / Info Box */}
-        <div className="intro-box">
-          <p className="intro-text">
-            Uma das vantagens mais interessantes em ser assinante do Cowork, é que você paga apenas{" "}
-            <strong className="highlight-price">R$ 35,00</strong> por hora, e se estourar o limite de horas do seu
-            pacote pode comprar horas adicionais também a{" "}
-            <strong className="highlight-price">R$ 35,00</strong> a hr. Todos os pacotes têm carência de{" "}
-            <strong className="highlight-price">3 meses</strong>, e as horas não são cumulativas.
+    <section id="planos" className="py-24 px-6 bg-stone-950 text-white scroll-mt-24">
+      <div className="max-w-7xl mx-auto">
+        {/* Section Header */}
+        <div className="text-center max-w-3xl mx-auto mb-10">
+          <div className="flex items-center justify-center gap-3 mb-4">
+            <span className="w-6 h-[2px] bg-brand-red block" aria-hidden="true" />
+            <span className="text-brand-red font-mono text-xs uppercase tracking-widest font-semibold">
+              Assinaturas Mensais
+            </span>
+            <span className="w-6 h-[2px] bg-brand-red block" aria-hidden="true" />
+          </div>
+          <h2 className="font-display text-3xl sm:text-4xl font-extrabold uppercase tracking-tight text-white mb-3">
+            Planos de Coworking
+          </h2>
+          <p className="font-mono text-xs sm:text-sm uppercase tracking-wider text-zinc-400">
+            O estúdio de locação mais barato do Centro de SP com infraestrutura premium, a passos do metrô
           </p>
         </div>
 
-        {/* Cards Container */}
-        <div className="cards-grid">
-          {plans.map((p) => (
-            <div key={p.id} className="pricing-card" id={`pricing-card-${p.id}`}>
-              <div className="card-header-block">
-                <div className="plan-name">{p.name}</div>
-                <div className="price-block">
-                  <span className="currency">R$</span>
-                  <span className="price-number">{p.price}</span>
-                  <span className="period">/mês</span>
-                </div>
-              </div>
-              <ul className="benefits-list">
-                {p.features?.map((feat, idx) => (
-                  <li key={idx} className="benefit-item">
-                    {feat}
-                  </li>
-                ))}
-              </ul>
-              <button 
-                className="enter-btn"
-                onClick={() => setSelectedPlan({ id: p.id, name: p.name, price: p.price })}
+        {/* Highlight Info Box */}
+        <div className="max-w-3xl mx-auto mb-14 bg-stone-900 border border-white/10 border-l-4 border-l-brand-red rounded-lg p-6 shadow-lg text-left">
+          <p className="text-sm sm:text-base leading-relaxed text-zinc-300 font-sans">
+            Uma das vantagens mais interessantes em ser assinante do Cowork é pagar a partir de{" "}
+            <strong className="text-brand-red font-mono font-bold tabular-nums">R$ 35,00</strong> por hora — e, se
+            ultrapassar o limite do seu pacote, adquirir horas adicionais também por{" "}
+            <strong className="text-brand-red font-mono font-bold tabular-nums">R$ 35,00/h</strong>. Todos os pacotes
+            possuem carência de <strong className="text-brand-red font-mono font-bold tabular-nums">3 meses</strong> e
+            as horas não são cumulativas.
+          </p>
+        </div>
+
+        {/* Cards Grid */}
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-7">
+          {plans.map((p, idx) => {
+            const isPopular = p.id === "professional" || idx === 1;
+            return (
+              <div
+                key={p.id}
+                id={`pricing-card-${p.id}`}
+                className={[
+                  "relative bg-stone-900 rounded-xl p-8 flex flex-col justify-between transition-all duration-300 hover:-translate-y-1.5 shadow-xl",
+                  isPopular
+                    ? "border-2 border-brand-red/70 ring-1 ring-brand-red/20"
+                    : "border border-white/10 hover:border-brand-red/40",
+                ].join(" ")}
               >
-                ENTRAR
-              </button>
-            </div>
-          ))}
+                {isPopular && (
+                  <div className="absolute -top-3.5 left-1/2 -translate-x-1/2 bg-brand-red text-white text-[10px] font-mono font-bold uppercase tracking-widest px-3.5 py-1 rounded-full inline-flex items-center gap-1 shadow-md">
+                    <Sparkles size={11} strokeWidth={1.75} aria-hidden="true" />
+                    Mais Escolhido
+                  </div>
+                )}
+
+                <div>
+                  <div className="text-center pb-6 mb-6 border-b border-white/10">
+                    <h3 className="font-display text-lg font-bold uppercase tracking-widest text-brand-red mb-3">
+                      {p.name}
+                    </h3>
+                    <div className="flex items-baseline justify-center gap-1 font-mono tabular-nums">
+                      <span className="text-base font-medium text-zinc-400">R$</span>
+                      <span className="text-5xl font-extrabold text-white tracking-tight">{p.price}</span>
+                      <span className="text-xs text-zinc-400">/mês</span>
+                    </div>
+                  </div>
+
+                  <ul className="space-y-3 mb-8 text-left">
+                    {p.features?.map((feat: string, fIdx: number) => (
+                      <li
+                        key={fIdx}
+                        className="flex items-start gap-2.5 text-sm text-zinc-300 pb-2.5 border-b border-white/5 last:border-b-0"
+                      >
+                        <Check
+                          size={15}
+                          strokeWidth={1.75}
+                          aria-hidden="true"
+                          className="text-brand-red shrink-0 mt-0.5"
+                        />
+                        <span>{feat}</span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => setSelectedPlan({ id: p.id, name: p.name, price: p.price })}
+                  className="btn-shimmer w-full bg-brand-red hover:bg-red-700 text-white font-mono text-xs font-bold uppercase tracking-[0.2em] py-3.5 px-6 rounded-lg transition-all duration-200 cursor-pointer active:scale-[0.99] shadow-md"
+                >
+                  Assinar Plano
+                </button>
+              </div>
+            );
+          })}
         </div>
       </div>
 
       {/* Subscription Checkout Modal */}
       {selectedPlan && (
         <div className="fixed inset-0 bg-black/80 backdrop-blur-md z-50 flex items-center justify-center p-4">
-          <div className="bg-stone-900 border border-white/10 w-full max-w-md p-6 rounded-sm space-y-5 shadow-2xl relative text-left">
-            <button 
+          <div className="bg-stone-900 border border-white/10 w-full max-w-md p-6 rounded-xl space-y-5 shadow-2xl relative text-left">
+            <button
+              type="button"
               onClick={() => setSelectedPlan(null)}
-              className="absolute right-4 top-4 text-zinc-400 hover:text-white transition-all"
+              aria-label="Fechar checkout do plano"
+              className="absolute right-4 top-4 text-zinc-400 hover:text-white transition-colors cursor-pointer"
             >
-              <X size={18} />
+              <X size={18} strokeWidth={1.75} aria-hidden="true" />
             </button>
 
-            <div className="border-b border-white/5 pb-3">
-              <span className="font-mono text-[9px] text-[#ff5757] uppercase tracking-widest font-bold">Assinatura de Plano Coworking</span>
-              <h4 className="font-sans font-extrabold text-lg text-white uppercase">Plano {selectedPlan.name}</h4>
+            <div className="border-b border-white/10 pb-3">
+              <span className="font-mono text-[10px] text-brand-red uppercase tracking-widest font-bold">
+                Assinatura de Plano Coworking
+              </span>
+              <h4 className="font-display font-extrabold text-lg text-white uppercase mt-0.5">
+                Plano {selectedPlan.name}
+              </h4>
             </div>
 
             <form onSubmit={handlePlanCheckout} className="space-y-4">
-              <div className="space-y-3">
-                <span className="font-mono text-[9px] uppercase tracking-widest text-zinc-500 block">Escolha a Recorrência</span>
+              <div className="space-y-2.5">
+                <span className="font-mono text-[10px] uppercase tracking-widest text-zinc-400 block">
+                  Escolha a Recorrência
+                </span>
                 <div className="grid grid-cols-2 gap-3">
                   <button
                     type="button"
                     onClick={() => setCycle("3")}
-                    className={`py-3 rounded border font-mono text-[11px] font-bold uppercase transition-all ${
-                      cycle === "3" 
-                        ? "bg-[#ff5757]/10 border-[#ff5757] text-white" 
-                        : "bg-stone-950 border-white/5 text-zinc-400 hover:text-white"
+                    className={`py-3 rounded-lg border font-mono text-[11px] font-bold uppercase transition-all cursor-pointer ${
+                      cycle === "3"
+                        ? "bg-brand-red/15 border-brand-red text-white"
+                        : "bg-stone-950 border-white/10 text-zinc-400 hover:text-white"
                     }`}
                   >
                     3 Meses (Carência)
@@ -396,10 +252,10 @@ export default function Pricing() {
                   <button
                     type="button"
                     onClick={() => setCycle("6")}
-                    className={`py-3 rounded border font-mono text-[11px] font-bold uppercase transition-all ${
-                      cycle === "6" 
-                        ? "bg-[#ff5757]/10 border-[#ff5757] text-white" 
-                        : "bg-stone-950 border-white/5 text-zinc-400 hover:text-white"
+                    className={`py-3 rounded-lg border font-mono text-[11px] font-bold uppercase transition-all cursor-pointer ${
+                      cycle === "6"
+                        ? "bg-brand-red/15 border-brand-red text-white"
+                        : "bg-stone-950 border-white/10 text-zinc-400 hover:text-white"
                     }`}
                   >
                     6 Meses (Fidelidade)
@@ -407,77 +263,86 @@ export default function Pricing() {
                 </div>
               </div>
 
-              {/* Personal Details fields */}
               <div className="space-y-3">
-                <span className="font-mono text-[9px] uppercase tracking-widest text-zinc-500 block">Seus Dados Pessoais</span>
-                
+                <span className="font-mono text-[10px] uppercase tracking-widest text-zinc-400 block">
+                  Seus Dados Pessoais
+                </span>
+
                 <div className="space-y-1">
-                  <label className="text-[10px] font-mono uppercase tracking-wider text-zinc-400 block">Nome Completo</label>
+                  <label className="text-[10px] font-mono uppercase tracking-wider text-zinc-400 block">
+                    Nome Completo
+                  </label>
                   <input
                     type="text"
                     required
                     value={name}
                     onChange={(e) => setName(e.target.value)}
                     placeholder="Seu nome aqui"
-                    className="w-full bg-stone-950 border border-white/5 rounded px-3 py-2 text-xs text-white focus:outline-none focus:border-[#ff5757]"
+                    className="w-full bg-stone-950 border border-white/10 rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:border-brand-red"
                   />
                 </div>
 
                 <div className="space-y-1">
-                  <label className="text-[10px] font-mono uppercase tracking-wider text-zinc-400 block">E-mail de Contato</label>
+                  <label className="text-[10px] font-mono uppercase tracking-wider text-zinc-400 block">
+                    E-mail de Contato
+                  </label>
                   <input
                     type="email"
                     required
                     value={email}
                     onChange={(e) => setEmail(e.target.value)}
                     placeholder="exemplo@email.com"
-                    className="w-full bg-stone-950 border border-white/5 rounded px-3 py-2 text-xs text-white focus:outline-none focus:border-[#ff5757]"
+                    className="w-full bg-stone-950 border border-white/10 rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:border-brand-red"
                   />
                 </div>
 
                 <div className="space-y-1">
-                  <label className="text-[10px] font-mono uppercase tracking-wider text-zinc-400 block">WhatsApp / Telefone</label>
+                  <label className="text-[10px] font-mono uppercase tracking-wider text-zinc-400 block">
+                    WhatsApp / Telefone
+                  </label>
                   <input
                     type="tel"
                     required
                     value={phone}
                     onChange={(e) => setPhone(e.target.value)}
                     placeholder="(11) 99999-9999"
-                    className="w-full bg-stone-950 border border-white/5 rounded px-3 py-2 text-xs text-white focus:outline-none focus:border-[#ff5757]"
+                    className="w-full bg-stone-950 border border-white/10 rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:border-brand-red"
                   />
                 </div>
               </div>
 
-              <div className="bg-stone-950/80 p-3.5 rounded border border-white/5 space-y-1.5 text-xs">
+              <div className="bg-stone-950 p-3.5 rounded-lg border border-white/10 space-y-1.5 text-xs font-mono tabular-nums">
                 <div className="flex justify-between">
-                  <span className="text-zinc-500 font-mono text-[10px] uppercase">Custo Mensal</span>
-                  <span className="text-white font-bold">R$ {selectedPlan.price.toFixed(2)} / mês</span>
+                  <span className="text-zinc-400 text-[10px] uppercase">Custo Mensal</span>
+                  <span className="text-white font-bold">R$ {selectedPlan.price.toFixed(2).replace(".", ",")} / mês</span>
                 </div>
-                <div className="flex justify-between border-t border-white/5 pt-1.5">
-                  <span className="text-[#ff5757] font-mono text-[10px] uppercase font-bold">Primeira mensalidade a pagar agora</span>
-                  <span className="text-[#ff5757] font-bold font-mono text-sm">R$ {selectedPlan.price.toFixed(2)}</span>
+                <div className="flex justify-between border-t border-white/10 pt-1.5">
+                  <span className="text-brand-red text-[10px] uppercase font-bold">Primeira mensalidade agora</span>
+                  <span className="text-brand-red font-bold text-sm">
+                    R$ {selectedPlan.price.toFixed(2).replace(".", ",")}
+                  </span>
                 </div>
               </div>
 
               <button
                 type="submit"
                 disabled={loading}
-                className="w-full bg-[#ff5757] hover:bg-red-600 disabled:opacity-50 text-white font-mono text-[11px] py-3.5 rounded font-bold uppercase tracking-wider flex items-center justify-center gap-2 transition-all shadow-lg shadow-[#ff5757]/10"
+                className="btn-shimmer w-full bg-brand-red hover:bg-red-700 disabled:opacity-50 text-white font-mono text-[11px] py-3.5 rounded-lg font-bold uppercase tracking-wider flex items-center justify-center gap-2 transition-all cursor-pointer shadow-lg"
               >
                 {loading ? (
                   <>
-                    <RefreshCw className="animate-spin" size={14} />
+                    <RefreshCw className="animate-spin shrink-0" size={14} strokeWidth={1.75} aria-hidden="true" />
                     Iniciando Checkout...
                   </>
                 ) : (
                   <>
-                    <CreditCard size={14} />
+                    <CreditCard size={14} strokeWidth={1.75} aria-hidden="true" className="shrink-0" />
                     Confirmar Assinatura via InfinitePay
                   </>
                 )}
               </button>
 
-              <p className="text-[9px] text-zinc-500 text-center font-mono uppercase tracking-wider">
+              <p className="text-[10px] text-zinc-400 text-center font-mono uppercase tracking-wider">
                 Parcele ou pague à vista com segurança via checkout oficial InfinitePay
               </p>
             </form>

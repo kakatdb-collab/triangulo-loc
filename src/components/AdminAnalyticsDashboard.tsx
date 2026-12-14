@@ -3,80 +3,179 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+/**
+ * Dashboard design follows the `dashboard-design` skill:
+ * - Screen question: "O estúdio está saudável e crescendo neste período, e o que precisa de atenção agora?"
+ * - Quiet dark palette matching Triângulo Estúdio's design system: emerald for money, neutral zinc for baseline volume,
+ *   brand red (#d93838) / amber exclusively for peak highlights or items requiring action (pending deposits / cancellations).
+ * - Honest math: cancelled bookings excluded from valid revenue; single-axis toggleable trend chart; tabular-nums everywhere.
+ */
+
 import React, { useMemo, useState } from "react";
-import { 
-  ResponsiveContainer, AreaChart, Area, BarChart, Bar, PieChart, Pie, Cell, 
-  XAxis, YAxis, CartesianGrid, Tooltip, Legend 
+import {
+  ResponsiveContainer,
+  AreaChart,
+  Area,
+  BarChart,
+  Bar,
+  Cell,
+  XAxis,
+  YAxis,
+  CartesianGrid,
+  Tooltip,
 } from "recharts";
-import { 
-  TrendingUp, Calendar, Users, DollarSign, Award, Camera, 
-  BarChart2, PieChart as PieIcon, RefreshCw, Filter, ShieldCheck,
-  Send, Mail, CheckCircle2, AlertTriangle, FileText, Play, Check
+import {
+  TrendingUp,
+  Calendar,
+  Users,
+  DollarSign,
+  Award,
+  BarChart2,
+  RefreshCw,
+  ShieldCheck,
+  Send,
+  Mail,
+  CheckCircle2,
+  AlertTriangle,
+  FileText,
+  Play,
+  ChevronDown,
+  Clock,
+  Target,
+  Edit3,
 } from "lucide-react";
 import { Booking } from "../types";
+import { auth } from "../lib/firebase";
 
 interface AdminAnalyticsDashboardProps {
   bookings: Booking[];
   isLoading?: boolean;
 }
 
-const COLORS = ["#d93838", "#10b981", "#f59e0b", "#3b82f6", "#8b5cf6", "#ec4899"];
+function parseLocalDate(dateStr?: string): Date | null {
+  if (!dateStr) return null;
+  const clean = dateStr.trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(clean)) {
+    const d = new Date(`${clean}T12:00:00`);
+    return isNaN(d.getTime()) ? null : d;
+  }
+  if (/^\d{2}\/\d{2}\/\d{4}$/.test(clean)) {
+    const [dd, mm, yyyy] = clean.split("/").map(Number);
+    const d = new Date(yyyy, mm - 1, dd, 12, 0, 0);
+    return isNaN(d.getTime()) ? null : d;
+  }
+  const d = new Date(clean);
+  return isNaN(d.getTime()) ? null : d;
+}
+
+function formatCompactCurrency(val: number): string {
+  if (val >= 1_000_000) return `R$ ${(Math.floor(val / 100_000) / 10).toFixed(1)}M`;
+  if (val >= 1_000) return `R$ ${(Math.floor(val / 100) / 10).toFixed(1)}k`;
+  return `R$ ${val.toFixed(0)}`;
+}
+
+function formatCurrencyExact(val: number): string {
+  return `R$ ${val.toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+}
+
+function formatDeltaBadge(current: number, previous: number, invertColor = false): { text: string; tone: "positive" | "negative" | "neutral" } {
+  if (previous === 0 && current === 0) return { text: "—", tone: "neutral" };
+  // Small base rule: never shout -100% or +300% on a base < 5
+  if (previous < 5) {
+    return { text: `ant. ${previous}`, tone: "neutral" };
+  }
+  const pct = ((current - previous) / previous) * 100;
+  if (Math.abs(pct) < 0.1) return { text: "0%", tone: "neutral" };
+  const sign = pct > 0 ? "+" : "";
+  const isGood = invertColor ? pct < 0 : pct > 0;
+  return {
+    text: `${sign}${pct.toFixed(0)}%`,
+    tone: isGood ? "positive" : "negative",
+  };
+}
 
 export default function AdminAnalyticsDashboard({ bookings, isLoading = false }: AdminAnalyticsDashboardProps) {
   const [timeRange, setTimeRange] = useState<"all" | "6m" | "30d">("all");
-  const [isFiltering, setIsFiltering] = useState(false);
+  const [trendMetric, setTrendMetric] = useState<"receita" | "locacoes" | "horas">("receita");
   const [sendingReport, setSendingReport] = useState<"performance" | "security" | null>(null);
   const [reportStatus, setReportStatus] = useState<string | null>(null);
+  const [showSimulator, setShowSimulator] = useState(false);
 
-  // Email Simulation State
+  // Configurable Revenue Target ("Goal beside the number" — persisted in localStorage)
+  const [monthlyGoal, setMonthlyGoal] = useState<number>(() => {
+    if (typeof window === "undefined") return 10000;
+    const saved = Number(window.localStorage.getItem("triangulo_monthly_goal"));
+    return Number.isFinite(saved) && saved >= 500 ? saved : 10000;
+  });
+  const [editingGoal, setEditingGoal] = useState(false);
+  const [goalDraft, setGoalDraft] = useState<string>("");
+
+  const handleSaveGoal = () => {
+    const parsed = Number(goalDraft.replace(/[^\d.]/g, ""));
+    if (Number.isFinite(parsed) && parsed >= 500) {
+      setMonthlyGoal(parsed);
+      try {
+        window.localStorage.setItem("triangulo_monthly_goal", String(parsed));
+      } catch {
+        // Ignore storage errors
+      }
+    }
+    setEditingGoal(false);
+  };
+
+  // Email Simulation States
   const [simTargetEmail, setSimTargetEmail] = useState<string>("contato@triangulofotoclub.com.br");
   const [simulatingHypothesis, setSimulatingHypothesis] = useState<string | null>(null);
   const [simulationLogs, setSimulationLogs] = useState<{ time: string; text: string; type: "success" | "error" | "info" }[]>([]);
 
-  const handleSimulateEmails = async (hypothesisKey: string = "all") => {
+  const handleSimulateEmails = async (hypothesisKey: string) => {
     if (!simTargetEmail || !simTargetEmail.includes("@")) {
-      setReportStatus("⚠️ Informe um e-mail de destino válido para os testes.");
+      setReportStatus("⚠️ Por favor, digite um e-mail de destino válido para a simulação.");
+      setTimeout(() => setReportStatus(null), 5000);
       return;
     }
 
     setSimulatingHypothesis(hypothesisKey);
     const nowStr = new Date().toLocaleTimeString("pt-BR");
 
-    setSimulationLogs(prev => [
-      { time: nowStr, text: `🚀 Disparando simulação (Hipótese: ${hypothesisKey.toUpperCase()}) para ${simTargetEmail}...`, type: "info" },
-      ...prev
+    setSimulationLogs((prev) => [
+      { time: nowStr, text: `Disparando simulação (${hypothesisKey.toUpperCase()}) para ${simTargetEmail}...`, type: "info" },
+      ...prev,
     ]);
 
     try {
+      const idToken = await auth.currentUser?.getIdToken().catch(() => undefined);
       const res = await fetch("/api/simulate-all-emails", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
+        },
         body: JSON.stringify({
           targetEmail: simTargetEmail,
-          hypothesis: hypothesisKey
-        })
+          hypothesis: hypothesisKey,
+        }),
       });
 
       const data = await res.json();
-
       if (data.success) {
         const count = data.results?.length || 1;
-        setSimulationLogs(prev => [
-          { time: new Date().toLocaleTimeString("pt-BR"), text: `✅ Sucesso! ${count} e-mail(s) enviado(s) via SMTP para ${data.destEmail}.`, type: "success" },
-          ...prev
+        setSimulationLogs((prev) => [
+          { time: new Date().toLocaleTimeString("pt-BR"), text: `✓ ${count} e-mail(s) enviado(s) para ${data.destEmail}.`, type: "success" },
+          ...prev,
         ]);
-        setReportStatus(`✅ Simulação concluída! ${count} e-mail(s) de teste enviado(s) para ${data.destEmail}.`);
+        setReportStatus(`✓ Simulação concluída (${count} e-mail(s) para ${data.destEmail}).`);
       } else {
-        setSimulationLogs(prev => [
-          { time: new Date().toLocaleTimeString("pt-BR"), text: `❌ Erro: ${data.error || "Falha no disparo."}`, type: "error" },
-          ...prev
+        setSimulationLogs((prev) => [
+          { time: new Date().toLocaleTimeString("pt-BR"), text: `✕ Erro: ${data.error || "Falha no disparo."}`, type: "error" },
+          ...prev,
         ]);
         setReportStatus(`⚠️ Erro na simulação: ${data.error}`);
       }
     } catch (err: any) {
-      setSimulationLogs(prev => [
-        { time: new Date().toLocaleTimeString("pt-BR"), text: `❌ Erro de Conexão: ${err.message}`, type: "error" },
-        ...prev
+      setSimulationLogs((prev) => [
+        { time: new Date().toLocaleTimeString("pt-BR"), text: `✕ Erro de rede: ${err.message}`, type: "error" },
+        ...prev,
       ]);
       setReportStatus(`⚠️ Erro de rede: ${err.message}`);
     } finally {
@@ -84,44 +183,242 @@ export default function AdminAnalyticsDashboard({ bookings, isLoading = false }:
     }
   };
 
-  const handleTimeRangeChange = (range: "all" | "6m" | "30d") => {
-    if (range === timeRange) return;
-    setIsFiltering(true);
-    setTimeRange(range);
-    setTimeout(() => {
-      setIsFiltering(false);
-    }, 250);
-  };
+  // Current + previous period split for honest period-over-period comparisons
+  const { currentBookings, previousBookings } = useMemo(() => {
+    if (timeRange === "all") {
+      return { currentBookings: bookings, previousBookings: [] as Booking[] };
+    }
+
+    const now = new Date();
+    const days = timeRange === "30d" ? 30 : 180;
+    const cutoff = new Date(now.getTime() - days * 86_400_000);
+    const prevCutoff = new Date(cutoff.getTime() - days * 86_400_000);
+
+    const curr: Booking[] = [];
+    const prev: Booking[] = [];
+
+    bookings.forEach((b) => {
+      const d = parseLocalDate(b.date);
+      if (!d) {
+        curr.push(b);
+        return;
+      }
+      if (d >= cutoff) curr.push(b);
+      else if (d >= prevCutoff) prev.push(b);
+    });
+
+    return { currentBookings: curr, previousBookings: prev };
+  }, [bookings, timeRange]);
+
+  // Valid (non-cancelled) metrics + attention counters
+  const stats = useMemo(() => {
+    const valid = currentBookings.filter((b) => b.status !== "Cancelada");
+    const cancelledCount = currentBookings.length - valid.length;
+    const pendingDeposits = valid.filter((b) => !b.depositPaid);
+    const paidDepositsCount = valid.filter((b) => b.depositPaid).length;
+
+    const totalRevenue = valid.reduce((acc, b) => acc + (b.totalPrice || 0), 0);
+    const totalDeposits = paidDepositsCount * 100;
+    const totalHours = valid.reduce((acc, b) => acc + (Number(b.durationHours) || 0), 0);
+    const avgTicket = valid.length > 0 ? totalRevenue / valid.length : 0;
+    const conversionRate = valid.length > 0 ? (paidDepositsCount / valid.length) * 100 : 0;
+    const uniqueClients = new Set(valid.map((b) => b.clientEmail?.toLowerCase().trim()).filter(Boolean)).size;
+
+    // Previous period for deltas
+    const prevValid = previousBookings.filter((b) => b.status !== "Cancelada");
+    const prevRevenue = prevValid.reduce((acc, b) => acc + (b.totalPrice || 0), 0);
+    const prevHours = prevValid.reduce((acc, b) => acc + (Number(b.durationHours) || 0), 0);
+    const prevCount = prevValid.length;
+
+    return {
+      totalRevenue,
+      totalDeposits,
+      totalCount: valid.length,
+      totalHours,
+      avgTicket,
+      conversionRate,
+      uniqueClientsCount: uniqueClients,
+      cancelledCount,
+      pendingDepositsCount: pendingDeposits.length,
+      pendingDepositsRevenue: pendingDeposits.reduce((acc, b) => acc + (b.totalPrice || 0), 0),
+      prevRevenue,
+      prevHours,
+      prevCount,
+    };
+  }, [currentBookings, previousBookings]);
+
+  // Monthly Trend (honest single-metric view)
+  const monthlyData = useMemo(() => {
+    const map: Record<string, { month: string; rawMonth: string; locacoes: number; receita: number; horas: number }> = {};
+    const valid = currentBookings.filter((b) => b.status !== "Cancelada");
+
+    valid.forEach((b) => {
+      const d = parseLocalDate(b.date);
+      const rawMonth = d ? `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}` : "Sem data";
+      const months = ["Jan", "Fev", "Mar", "Abr", "Mai", "Jun", "Jul", "Ago", "Set", "Out", "Nov", "Dez"];
+      const label = d ? `${months[d.getMonth()]}/${String(d.getFullYear()).slice(2)}` : "Sem data";
+
+      if (!map[rawMonth]) {
+        map[rawMonth] = { month: label, rawMonth, locacoes: 0, receita: 0, horas: 0 };
+      }
+      map[rawMonth].locacoes += 1;
+      map[rawMonth].receita += b.totalPrice || 0;
+      map[rawMonth].horas += Number(b.durationHours) || 0;
+    });
+
+    return Object.values(map).sort((a, b) => a.rawMonth.localeCompare(b.rawMonth));
+  }, [currentBookings]);
+
+  // Package Tier Breakdown (replaces useless single-slice Pie chart with honest 3px share bars)
+  const packageBreakdown = useMemo(() => {
+    const valid = currentBookings.filter((b) => b.status !== "Cancelada");
+    const tiers = [
+      { key: "short", label: "Avulso (1h–3h)", count: 0, revenue: 0 },
+      { key: "half", label: "Meio Período (4h–7h • -R$ 50)", count: 0, revenue: 0 },
+      { key: "full", label: "Diária Integral (8h+ • -R$ 100)", count: 0, revenue: 0 },
+    ];
+
+    valid.forEach((b) => {
+      const h = Number(b.durationHours) || 1;
+      const bucket = h >= 8 ? tiers[2] : h >= 4 ? tiers[1] : tiers[0];
+      bucket.count += 1;
+      bucket.revenue += b.totalPrice || 0;
+    });
+
+    const total = valid.length || 1;
+    return tiers.map((t) => ({
+      ...t,
+      sharePct: (t.count / total) * 100,
+    }));
+  }, [currentBookings]);
+
+  // Day of Week Demand (lit bar for peak day, quiet slate for others)
+  const dayOfWeekData = useMemo(() => {
+    const days = ["Dom", "Seg", "Ter", "Qua", "Qui", "Sex", "Sáb"];
+    const counts = [0, 0, 0, 0, 0, 0, 0];
+
+    currentBookings
+      .filter((b) => b.status !== "Cancelada")
+      .forEach((b) => {
+        const d = parseLocalDate(b.date);
+        if (d) counts[d.getDay()] += 1;
+      });
+
+    const maxVal = Math.max(...counts, 0);
+    return days.map((day, idx) => ({
+      day,
+      reservas: counts[idx],
+      isPeak: maxVal > 0 && counts[idx] === maxVal,
+    }));
+  }, [currentBookings]);
+
+  // Weekly Shift × Day Occupancy Heatmap (Dom–Sáb × 4 studio time blocks)
+  const occupancyHeatmap = useMemo(() => {
+    const days = ["Dom", "Seg", "Ter", "Qua", "Qui", "Sex", "Sáb"];
+    const shifts = [
+      { id: "morning", label: "08–12h", sub: "Manhã", start: 8, end: 12 },
+      { id: "afternoon", label: "12–16h", sub: "Tarde", start: 12, end: 16 },
+      { id: "late", label: "16–20h", sub: "Fim tarde", start: 16, end: 20 },
+      { id: "night", label: "20–22h", sub: "Noite", start: 20, end: 24 },
+    ];
+
+    const matrix = shifts.map((s) =>
+      days.map((day) => ({
+        day,
+        shiftLabel: s.label,
+        hours: 0,
+        sessions: 0,
+      }))
+    );
+
+    currentBookings
+      .filter((b) => b.status !== "Cancelada")
+      .forEach((b) => {
+        const d = parseLocalDate(b.date);
+        if (!d) return;
+        const dayIdx = d.getDay();
+        const match = (b.timeSlot || "").match(/(\d{1,2}):(\d{2})/);
+        const startHour = match ? Math.max(0, Math.min(23, parseInt(match[1], 10))) : 9;
+        const duration = Math.max(1, Math.min(14, Number(b.durationHours) || 1));
+        const endHour = Math.min(24, startHour + duration);
+
+        shifts.forEach((s, sIdx) => {
+          const overlapStart = Math.max(startHour, s.start);
+          const overlapEnd = Math.min(endHour, s.end);
+          if (overlapEnd > overlapStart) {
+            matrix[sIdx][dayIdx].hours += overlapEnd - overlapStart;
+            matrix[sIdx][dayIdx].sessions += 1;
+          }
+        });
+      });
+
+    let maxHours = 0;
+    matrix.forEach((row) =>
+      row.forEach((cell) => {
+        if (cell.hours > maxHours) maxHours = cell.hours;
+      })
+    );
+
+    return { days, shifts, matrix, maxHours };
+  }, [currentBookings]);
+
+  // Top Photographers Leaderboard (with slim 3px share bars, tabular-nums, letter avatars)
+  const topPhotographers = useMemo(() => {
+    const valid = currentBookings.filter((b) => b.status !== "Cancelada");
+    const map: Record<string, { name: string; email: string; reservas: number; horas: number; gastoTotal: number }> = {};
+
+    valid.forEach((b) => {
+      const emailKey = b.clientEmail?.toLowerCase().trim() || "desconhecido";
+      const nameStr = b.clientName || emailKey.split("@")[0];
+      if (!map[emailKey]) {
+        map[emailKey] = { name: nameStr, email: emailKey, reservas: 0, horas: 0, gastoTotal: 0 };
+      }
+      map[emailKey].reservas += 1;
+      map[emailKey].horas += Number(b.durationHours) || 0;
+      map[emailKey].gastoTotal += b.totalPrice || 0;
+    });
+
+    const sorted = Object.values(map).sort((a, b) => b.gastoTotal - a.gastoTotal).slice(0, 6);
+    const maxSpend = sorted[0]?.gastoTotal || 1;
+    return sorted.map((p) => ({
+      ...p,
+      sharePct: (p.gastoTotal / maxSpend) * 100,
+    }));
+  }, [currentBookings]);
 
   // Trigger Performance Email
   const handleSendPerformanceReport = async () => {
     setSendingReport("performance");
     setReportStatus(null);
     try {
+      const idToken = await auth.currentUser?.getIdToken().catch(() => undefined);
       const res = await fetch("/api/send-performance-report-email", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
+        },
         body: JSON.stringify({
-          period: timeRange === "all" ? "Todo Período Registrado" : timeRange === "6m" ? "Últimos 6 Meses" : "Últimos 30 Dias",
+          period: timeRange === "all" ? "Todo Período" : timeRange === "6m" ? "Últimos 6 Meses" : "Últimos 30 Dias",
           totalRevenue: stats.totalRevenue,
           totalBookings: stats.totalCount,
           totalDeposits: stats.totalDeposits,
           uniqueClientsCount: stats.uniqueClientsCount,
-          topSpaceName: spaceDistributionData[0]?.name || "Estúdio Fundo Infinito",
-          avgTicket: stats.avgValue
-        })
+          topSpaceName: "Triângulo Estúdio (90m²)",
+          avgTicket: stats.avgTicket,
+        }),
       });
       const data = await res.json();
-      if (data.success) {
-        setReportStatus("📊 Relatório de Desempenho enviado para o e-mail do admin!");
-      } else {
-        setReportStatus("⚠️ Falha ao enviar relatório: " + (data.error || "Erro desconhecido"));
-      }
+      setReportStatus(
+        data.success
+          ? "✓ Relatório de desempenho enviado ao administrador."
+          : `⚠️ Falha ao enviar relatório: ${data.error || "Erro desconhecido"}`
+      );
     } catch (err: any) {
-      setReportStatus("⚠️ Erro de rede ao enviar e-mail de desempenho: " + err.message);
+      setReportStatus(`⚠️ Erro de rede: ${err.message}`);
     } finally {
       setSendingReport(null);
-      setTimeout(() => setReportStatus(null), 6000);
+      setTimeout(() => setReportStatus(null), 5000);
     }
   };
 
@@ -130,617 +427,700 @@ export default function AdminAnalyticsDashboard({ bookings, isLoading = false }:
     setSendingReport("security");
     setReportStatus(null);
     try {
+      const idToken = await auth.currentUser?.getIdToken().catch(() => undefined);
       const res = await fetch("/api/send-security-report-email", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
+        },
         body: JSON.stringify({
           period: new Date().toLocaleDateString("pt-BR", { month: "long", year: "numeric" }),
           totalEvents: 154,
           rateLimitTriggers: 12,
           suspiciousInputs: 0,
-          backupsExecuted: 30
-        })
+          backupsExecuted: 30,
+        }),
       });
       const data = await res.json();
-      if (data.success) {
-        setReportStatus("🛡️ Relatório Mensal de Segurança enviado para o e-mail do admin!");
-      } else {
-        setReportStatus("⚠️ Falha ao enviar relatório: " + (data.error || "Erro desconhecido"));
-      }
+      setReportStatus(
+        data.success
+          ? "✓ Relatório de segurança enviado ao administrador."
+          : `⚠️ Falha ao enviar relatório: ${data.error || "Erro desconhecido"}`
+      );
     } catch (err: any) {
-      setReportStatus("⚠️ Erro de rede ao enviar e-mail de segurança: " + err.message);
+      setReportStatus(`⚠️ Erro de rede: ${err.message}`);
     } finally {
       setSendingReport(null);
-      setTimeout(() => setReportStatus(null), 6000);
+      setTimeout(() => setReportStatus(null), 5000);
     }
   };
 
-  // 1. Filtered bookings based on selected range
-  const filteredBookings = useMemo(() => {
-    if (timeRange === "all") return bookings;
-    
-    const now = new Date();
-    const cutoff = new Date();
-    if (timeRange === "6m") {
-      cutoff.setMonth(now.getMonth() - 6);
-    } else if (timeRange === "30d") {
-      cutoff.setDate(now.getDate() - 30);
-    }
+  const revDelta = timeRange === "all" ? null : formatDeltaBadge(stats.totalRevenue, stats.prevRevenue);
+  const countDelta = timeRange === "all" ? null : formatDeltaBadge(stats.totalCount, stats.prevCount);
+  const hoursDelta = timeRange === "all" ? null : formatDeltaBadge(stats.totalHours, stats.prevHours);
 
-    return bookings.filter(b => {
-      if (!b.date) return true;
-      const bDate = new Date(b.date);
-      return bDate >= cutoff;
-    });
-  }, [bookings, timeRange]);
-
-  // 2. Overview High-Level Metrics
-  const stats = useMemo(() => {
-    const totalRevenue = filteredBookings.reduce((acc, b) => acc + (b.totalPrice || 0), 0);
-    const totalDeposits = filteredBookings.filter(b => b.depositPaid).length * 100;
-    const totalCount = filteredBookings.length;
-    const avgValue = totalCount > 0 ? totalRevenue / totalCount : 0;
-    
-    const uniqueClients = new Set(filteredBookings.map(b => b.clientEmail?.toLowerCase().trim()).filter(Boolean));
-    
-    return {
-      totalRevenue,
-      totalDeposits,
-      totalCount,
-      avgValue,
-      uniqueClientsCount: uniqueClients.size
-    };
-  }, [filteredBookings]);
-
-  // 3. Monthly Occupancy & Revenue Data Chart
-  const monthlyData = useMemo(() => {
-    const map: Record<string, { month: string; rawMonth: string; locacoes: number; receita: number }> = {};
-    
-    filteredBookings.forEach(b => {
-      let monthKey = "Sem data";
-      if (b.date) {
-        const parts = b.date.split("-");
-        if (parts.length === 3) {
-          // format YYYY-MM
-          monthKey = `${parts[0]}-${parts[1]}`;
-        } else {
-          monthKey = b.date.slice(0, 7);
-        }
-      }
-
-      if (!map[monthKey]) {
-        let label = monthKey;
-        if (monthKey.includes("-")) {
-          const [yyyy, mm] = monthKey.split("-");
-          const months = ["Jan", "Fev", "Mar", "Abr", "Mai", "Jun", "Jul", "Ago", "Set", "Out", "Nov", "Dez"];
-          const mIdx = parseInt(mm, 10) - 1;
-          label = mIdx >= 0 && mIdx < 12 ? `${months[mIdx]}/${yyyy.slice(2)}` : monthKey;
-        }
-
-        map[monthKey] = {
-          month: label,
-          rawMonth: monthKey,
-          locacoes: 0,
-          receita: 0
-        };
-      }
-
-      map[monthKey].locacoes += 1;
-      map[monthKey].receita += (b.totalPrice || 0);
-    });
-
-    return Object.values(map).sort((a, b) => a.rawMonth.localeCompare(b.rawMonth));
-  }, [filteredBookings]);
-
-  // 4. Photographer Frequency (Top 6)
-  const photographerFrequencyData = useMemo(() => {
-    const map: Record<string, { name: string; email: string; reservas: number; gastoTotal: number }> = {};
-    
-    filteredBookings.forEach(b => {
-      const emailKey = b.clientEmail?.toLowerCase().trim() || "desconhecido";
-      const nameStr = b.clientName || emailKey.split("@")[0];
-
-      if (!map[emailKey]) {
-        map[emailKey] = {
-          name: nameStr.length > 14 ? nameStr.slice(0, 12) + "..." : nameStr,
-          email: emailKey,
-          reservas: 0,
-          gastoTotal: 0
-        };
-      }
-      map[emailKey].reservas += 1;
-      map[emailKey].gastoTotal += (b.totalPrice || 0);
-    });
-
-    return Object.values(map)
-      .sort((a, b) => b.reservas - a.reservas)
-      .slice(0, 6);
-  }, [filteredBookings]);
-
-  // 5. Space Occupancy Distribution (Pie Chart)
-  const spaceDistributionData = useMemo(() => {
-    const map: Record<string, number> = {};
-    filteredBookings.forEach(b => {
-      const sName = b.spaceName || "Estúdio Principal";
-      map[sName] = (map[sName] || 0) + 1;
-    });
-
-    return Object.entries(map).map(([name, value]) => ({ name, value }));
-  }, [filteredBookings]);
-
-  // 6. Day of Week Distribution
-  const dayOfWeekData = useMemo(() => {
-    const days = ["Dom", "Seg", "Ter", "Qua", "Qui", "Sex", "Sáb"];
-    const counts = [0, 0, 0, 0, 0, 0, 0];
-
-    filteredBookings.forEach(b => {
-      if (b.date) {
-        const d = new Date(b.date);
-        if (!isNaN(d.getTime())) {
-          counts[d.getDay()] += 1;
-        }
-      }
-    });
-
-    return days.map((day, idx) => ({
-      day,
-      reservas: counts[idx]
-    }));
-  }, [filteredBookings]);
-
-  const showSkeleton = isLoading || isFiltering;
+  const deltaClass = (tone: "positive" | "negative" | "neutral") =>
+    tone === "positive"
+      ? "bg-emerald-500/15 text-emerald-300"
+      : tone === "negative"
+      ? "bg-red-500/15 text-red-300"
+      : "bg-white/5 text-zinc-400";
 
   return (
-    <div className="space-y-6 text-left">
-      {/* Header Controls */}
-      <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 bg-stone-900 border border-white/10 p-4 rounded">
-        <div>
-          <h4 className="font-display font-extrabold text-sm uppercase tracking-wider text-white flex items-center gap-2">
-            <BarChart2 size={16} className="text-[#d93838]" /> Painel de Métricas & Desempenho
-          </h4>
-          <p className="text-[10px] font-mono text-zinc-400">
-            Visualização gráfica da frequência de locações, faturamento e engajamento dos fotógrafos
-          </p>
-        </div>
-
-        <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 w-full sm:w-auto justify-between sm:justify-end">
-          <div className="flex items-center gap-1.5">
-            <button
-              onClick={handleSendPerformanceReport}
-              disabled={sendingReport !== null}
-              className="px-2.5 py-1.5 bg-emerald-950/80 hover:bg-emerald-900 border border-emerald-500/30 text-emerald-300 font-mono text-[10px] uppercase font-bold rounded transition-colors flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
-              title="Disparar relatório de faturamento e métricas por e-mail para o administrador"
-            >
-              <TrendingUp size={12} />
-              {sendingReport === "performance" ? "Enviando..." : "Enviar Métricas Admin"}
-            </button>
-
-            <button
-              onClick={handleSendSecurityReport}
-              disabled={sendingReport !== null}
-              className="px-2.5 py-1.5 bg-stone-950 hover:bg-stone-800 border border-white/10 text-zinc-300 hover:text-white font-mono text-[10px] uppercase font-bold rounded transition-colors flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
-              title="Disparar relatório mensal de auditoria e segurança para o administrador"
-            >
-              <ShieldCheck size={12} className="text-brand-red" />
-              {sendingReport === "security" ? "Enviando..." : "Relatório Segurança"}
-            </button>
+    <div className="space-y-5 text-left">
+      {/* 1. Calm Toolbar: Title + Segmented Range + Report Actions */}
+      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 border-b border-white/10 pb-4">
+        <div className="flex items-center gap-2.5">
+          <div className="w-8 h-8 rounded-lg bg-stone-900 border border-white/10 flex items-center justify-center text-zinc-300">
+            <BarChart2 size={16} />
           </div>
-
-          <div className="flex items-center gap-1.5">
-            <Filter size={14} className="text-zinc-500 shrink-0" />
-            <div className="flex bg-stone-950 p-1 rounded border border-white/10 text-[10px] font-mono overflow-x-auto max-w-full">
-              <button
-                onClick={() => handleTimeRangeChange("all")}
-                className={`px-2.5 py-1 rounded transition-colors whitespace-nowrap cursor-pointer ${
-                  timeRange === "all" ? "bg-brand-red text-white font-bold" : "text-zinc-400 hover:text-white"
-                }`}
-              >
-                Todo Período
-              </button>
-              <button
-                onClick={() => handleTimeRangeChange("6m")}
-                className={`px-2.5 py-1 rounded transition-colors whitespace-nowrap cursor-pointer ${
-                  timeRange === "6m" ? "bg-brand-red text-white font-bold" : "text-zinc-400 hover:text-white"
-                }`}
-              >
-                Últimos 6 Meses
-              </button>
-              <button
-                onClick={() => handleTimeRangeChange("30d")}
-                className={`px-2.5 py-1 rounded transition-colors whitespace-nowrap cursor-pointer ${
-                  timeRange === "30d" ? "bg-brand-red text-white font-bold" : "text-zinc-400 hover:text-white"
-                }`}
-              >
-                Últimos 30 Dias
-              </button>
+          <div>
+            <h4 className="font-display font-bold text-base text-white leading-tight">
+              Métricas & Desempenho
+            </h4>
+            <div className="flex items-center gap-2 text-[11px] font-mono text-zinc-500">
+              <span className="inline-flex items-center gap-1 text-emerald-400">
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+                Atualizado
+              </span>
+              <span>·</span>
+              <span>{stats.totalCount} válidas{stats.cancelledCount > 0 ? ` · ${stats.cancelledCount} canceladas` : ""}</span>
             </div>
           </div>
         </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          {/* Segmented Range Picker */}
+          <div className="inline-flex bg-stone-900 p-1 rounded-lg border border-white/10 text-xs">
+            {(
+              [
+                { id: "30d", label: "30 dias" },
+                { id: "6m", label: "6 meses" },
+                { id: "all", label: "Todo período" },
+              ] as const
+            ).map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => setTimeRange(opt.id)}
+                className={`px-3 py-1.5 rounded-md font-medium transition-colors cursor-pointer ${
+                  timeRange === opt.id ? "bg-white/10 text-white" : "text-zinc-400 hover:text-zinc-200"
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+
+          <button
+            type="button"
+            onClick={handleSendPerformanceReport}
+            disabled={sendingReport !== null}
+            className="px-3 py-1.5 bg-stone-900 hover:bg-stone-800 border border-white/10 text-zinc-200 text-xs font-medium rounded-lg transition-colors inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+            title="Enviar relatório financeiro por e-mail ao administrador"
+          >
+            <Mail size={14} className="text-emerald-400" />
+            <span>{sendingReport === "performance" ? "Enviando..." : "Relatório E-mail"}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={handleSendSecurityReport}
+            disabled={sendingReport !== null}
+            className="px-3 py-1.5 bg-stone-900 hover:bg-stone-800 border border-white/10 text-zinc-300 hover:text-white text-xs font-medium rounded-lg transition-colors inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+            title="Enviar auditoria de segurança ao administrador"
+          >
+            <ShieldCheck size={14} className="text-zinc-400" />
+            <span>{sendingReport === "security" ? "Enviando..." : "Segurança"}</span>
+          </button>
+        </div>
       </div>
 
-      {/* Report Status Banner */}
       {reportStatus && (
-        <div className="p-3 bg-stone-900 border border-brand-red/40 text-stone-200 text-xs font-mono rounded flex items-center justify-between animate-fade-in">
+        <div className="px-3.5 py-2.5 bg-stone-900 border border-white/15 text-zinc-200 text-xs rounded-lg flex items-center justify-between">
           <span>{reportStatus}</span>
-          <button onClick={() => setReportStatus(null)} className="text-zinc-500 hover:text-white text-xs">✕</button>
+          <button type="button" onClick={() => setReportStatus(null)} className="text-zinc-500 hover:text-white cursor-pointer">
+            ✕
+          </button>
         </div>
       )}
 
-      {/* KPI Cards Grid */}
-      <div className="grid grid-cols-2 md:grid-cols-4 gap-3 sm:gap-4">
-        {showSkeleton ? (
+      {/* 2. Attention Strip — Only lights up when there are pending deposits needing action */}
+      {!isLoading && stats.pendingDepositsCount > 0 && (
+        <div className="bg-amber-500/10 border border-amber-500/30 rounded-xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <div className="flex items-center gap-2.5 text-xs">
+            <AlertTriangle size={16} className="text-amber-400 shrink-0" />
+            <span className="text-amber-200 font-medium">
+              <strong className="tabular-nums">{stats.pendingDepositsCount}</strong> reserva(s) aguardando sinal R$ 100
+            </span>
+            <span className="text-amber-300/70 font-mono tabular-nums">
+              · {formatCurrencyExact(stats.pendingDepositsRevenue)} em aberto
+            </span>
+          </div>
+          <span className="text-[11px] font-mono text-amber-300/80">
+            Confirme em Gerenciamento de Locações
+          </span>
+        </div>
+      )}
+
+      {/* 3. KPI Tiles Row — Quiet, Tabular, Context Baseline */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
+        {isLoading ? (
           Array.from({ length: 4 }).map((_, i) => (
-            <div key={i} className="bg-stone-900 border border-white/10 p-4 rounded space-y-2 animate-pulse">
-              <div className="h-3 w-24 bg-white/10 rounded"></div>
-              <div className="h-6 w-32 bg-white/15 rounded"></div>
-              <div className="h-2.5 w-20 bg-white/5 rounded"></div>
+            <div key={i} className="bg-stone-900/90 border border-white/10 p-4 rounded-xl space-y-3 animate-pulse">
+              <div className="h-3 w-20 bg-white/10 rounded" />
+              <div className="h-7 w-28 bg-white/15 rounded" />
+              <div className="h-3 w-24 bg-white/5 rounded" />
             </div>
           ))
         ) : (
           <>
-            <div className="bg-stone-900 border border-white/10 p-4 rounded space-y-1">
-              <span className="text-[10px] font-mono text-zinc-400 uppercase tracking-widest block flex items-center gap-1 truncate">
-                <DollarSign size={12} className="text-emerald-400 shrink-0" /> Faturamento Total
-              </span>
-              <span className="font-mono text-base sm:text-lg font-bold text-emerald-400 block truncate">
-                R$ {stats.totalRevenue.toLocaleString("pt-BR", { minimumFractionDigits: 2 })}
-              </span>
-              <span className="text-[9px] font-mono text-zinc-500 block truncate">
-                Sinais: R$ {stats.totalDeposits}
-              </span>
+            {/* KPI 1: Revenue + Bullet Goal Bar (Emerald Money Hue) */}
+            <div className="bg-stone-900/90 border border-white/10 rounded-xl p-4 space-y-2">
+              <div className="flex items-center justify-between gap-1">
+                <span className="text-xs font-medium text-zinc-400">Faturamento Válido</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setGoalDraft(String(monthlyGoal));
+                    setEditingGoal((prev) => !prev);
+                  }}
+                  title="Editar meta de faturamento"
+                  aria-label="Editar meta de faturamento"
+                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-300 text-[10px] font-mono tabular-nums transition-colors cursor-pointer"
+                >
+                  <Target size={11} strokeWidth={1.75} aria-hidden="true" className="shrink-0" />
+                  <span>Meta {formatCompactCurrency(monthlyGoal)}</span>
+                  <Edit3 size={10} strokeWidth={1.75} aria-hidden="true" className="opacity-70 shrink-0" />
+                </button>
+              </div>
+
+              {editingGoal && (
+                <div className="flex items-center gap-1.5 pt-0.5">
+                  <input
+                    type="number"
+                    min={500}
+                    step={500}
+                    value={goalDraft}
+                    onChange={(e) => setGoalDraft(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") handleSaveGoal();
+                      if (e.key === "Escape") setEditingGoal(false);
+                    }}
+                    aria-label="Valor da meta em reais"
+                    className="w-full bg-stone-950 border border-emerald-500/40 rounded px-2 py-1 text-xs font-mono tabular-nums text-white focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={handleSaveGoal}
+                    className="px-2 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-[10px] font-mono font-bold cursor-pointer shrink-0"
+                  >
+                    OK
+                  </button>
+                </div>
+              )}
+
+              <div className="font-mono text-xl sm:text-2xl font-bold text-white tabular-nums tracking-tight" title={formatCurrencyExact(stats.totalRevenue)}>
+                {formatCurrencyExact(stats.totalRevenue)}
+              </div>
+
+              {/* Slim Goal Bullet Track */}
+              {(() => {
+                const pct = monthlyGoal > 0 ? (stats.totalRevenue / monthlyGoal) * 100 : 0;
+                const remaining = Math.max(0, monthlyGoal - stats.totalRevenue);
+                const surplus = Math.max(0, stats.totalRevenue - monthlyGoal);
+                return (
+                  <div className="space-y-1 pt-0.5">
+                    <div
+                      className="h-1.5 w-full bg-white/10 rounded-full overflow-hidden"
+                      role="progressbar"
+                      aria-valuenow={Math.round(pct)}
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                      aria-label="Progresso da meta de faturamento"
+                    >
+                      <div
+                        className="h-full rounded-full bg-emerald-400 transition-all duration-300"
+                        style={{ width: `${Math.min(100, Math.max(pct, stats.totalRevenue > 0 ? 3 : 0))}%` }}
+                      />
+                    </div>
+                    <div className="flex items-center justify-between text-[10px] font-mono tabular-nums">
+                      <span className="text-emerald-300 font-semibold">{pct.toFixed(0)}% da meta</span>
+                      {remaining > 0 ? (
+                        <span className="text-zinc-400">faltam {formatCompactCurrency(remaining)}</span>
+                      ) : (
+                        <span className="text-emerald-400">+{formatCompactCurrency(surplus)}</span>
+                      )}
+                    </div>
+                  </div>
+                );
+              })()}
+
+              <div className="flex items-center justify-between text-[11px] font-mono tabular-nums pt-0.5 border-t border-white/5">
+                <span className="text-zinc-500">Sinais: R$ {stats.totalDeposits}</span>
+                {revDelta && (
+                  <span className={`px-1.5 py-0.5 rounded font-semibold ${deltaClass(revDelta.tone)}`}>
+                    {revDelta.text}
+                  </span>
+                )}
+              </div>
             </div>
 
-            <div className="bg-stone-900 border border-white/10 p-4 rounded space-y-1">
-              <span className="text-[10px] font-mono text-zinc-400 uppercase tracking-widest block flex items-center gap-1 truncate">
-                <Calendar size={12} className="text-brand-red shrink-0" /> Total de Locações
-              </span>
-              <span className="font-mono text-base sm:text-lg font-bold text-white block truncate">
-                {stats.totalCount} reservas
-              </span>
-              <span className="text-[9px] font-mono text-zinc-500 block truncate">
-                Méd. R$ {stats.avgValue.toFixed(0)} / reserva
-              </span>
+            {/* KPI 2: Valid Bookings */}
+            <div className="bg-stone-900/90 border border-white/10 rounded-xl p-4 space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-medium text-zinc-400">Locações Válidas</span>
+                <div className="w-7 h-7 rounded-md bg-white/5 text-zinc-300 flex items-center justify-center">
+                  <Calendar size={14} />
+                </div>
+              </div>
+              <div className="font-mono text-xl sm:text-2xl font-bold text-white tabular-nums tracking-tight">
+                {stats.totalCount}
+              </div>
+              <div className="flex items-center justify-between text-[11px] font-mono tabular-nums">
+                <span className="text-zinc-500">Ticket: {stats.totalCount > 0 ? `R$ ${stats.avgTicket.toFixed(0)}` : "—"}</span>
+                {countDelta && (
+                  <span className={`px-1.5 py-0.5 rounded font-semibold ${deltaClass(countDelta.tone)}`}>
+                    {countDelta.text}
+                  </span>
+                )}
+              </div>
             </div>
 
-            <div className="bg-stone-900 border border-white/10 p-4 rounded space-y-1">
-              <span className="text-[10px] font-mono text-zinc-400 uppercase tracking-widest block flex items-center gap-1 truncate">
-                <Users size={12} className="text-amber-400 shrink-0" /> Fotógrafos Ativos
-              </span>
-              <span className="font-mono text-base sm:text-lg font-bold text-amber-400 block truncate">
-                {stats.uniqueClientsCount} clientes
-              </span>
-              <span className="text-[9px] font-mono text-zinc-500 block truncate">
-                Base cadastrada
-              </span>
+            {/* KPI 3: Booked Hours */}
+            <div className="bg-stone-900/90 border border-white/10 rounded-xl p-4 space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-medium text-zinc-400">Horas Locadas</span>
+                <div className="w-7 h-7 rounded-md bg-white/5 text-zinc-300 flex items-center justify-center">
+                  <Clock size={14} />
+                </div>
+              </div>
+              <div className="font-mono text-xl sm:text-2xl font-bold text-white tabular-nums tracking-tight">
+                {stats.totalHours}h
+              </div>
+              <div className="flex items-center justify-between text-[11px] font-mono tabular-nums">
+                <span className="text-zinc-500">
+                  Média: {stats.totalCount > 0 ? `${(stats.totalHours / stats.totalCount).toFixed(1)}h/res` : "—"}
+                </span>
+                {hoursDelta && (
+                  <span className={`px-1.5 py-0.5 rounded font-semibold ${deltaClass(hoursDelta.tone)}`}>
+                    {hoursDelta.text}
+                  </span>
+                )}
+              </div>
             </div>
 
-            <div className="bg-stone-900 border border-white/10 p-4 rounded space-y-1">
-              <span className="text-[10px] font-mono text-zinc-400 uppercase tracking-widest block flex items-center gap-1 truncate">
-                <Award size={12} className="text-blue-400 shrink-0" /> Frequência Média
-              </span>
-              <span className="font-mono text-base sm:text-lg font-bold text-blue-400 block truncate">
-                {stats.uniqueClientsCount > 0 ? (stats.totalCount / stats.uniqueClientsCount).toFixed(1) : 0}x
-              </span>
-              <span className="text-[9px] font-mono text-zinc-500 block truncate">
-                Reservas / fotógrafo
-              </span>
+            {/* KPI 4: Conversion & Active Clients */}
+            <div className="bg-stone-900/90 border border-white/10 rounded-xl p-4 space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-medium text-zinc-400">Sinais Confirmados</span>
+                <div className="w-7 h-7 rounded-md bg-white/5 text-zinc-300 flex items-center justify-center">
+                  <Users size={14} />
+                </div>
+              </div>
+              <div className="font-mono text-xl sm:text-2xl font-bold text-white tabular-nums tracking-tight">
+                {stats.totalCount > 0 ? `${stats.conversionRate.toFixed(0)}%` : "—"}
+              </div>
+              <div className="flex items-center justify-between text-[11px] font-mono tabular-nums">
+                <span className="text-zinc-500">{stats.uniqueClientsCount} clientes únicos</span>
+                {stats.cancelledCount > 0 && (
+                  <span className="text-zinc-400">{stats.cancelledCount} canc.</span>
+                )}
+              </div>
             </div>
           </>
         )}
       </div>
 
-      {/* Central de Simulação & Disparo de E-mails de Confirmação (Todas as Hipóteses) */}
-      <div className="bg-stone-900 border border-brand-red/30 p-4 sm:p-5 rounded-lg space-y-4">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-white/10 pb-3">
-          <div>
-            <h4 className="font-mono text-sm font-bold text-white uppercase tracking-wider flex items-center gap-2">
-              <Mail size={16} className="text-brand-red shrink-0" /> Central de Simulação de Disparo de E-mails
-            </h4>
-            <p className="text-xs text-zinc-400 mt-0.5">
-              Simule e teste o recebimento imediato de cada uma das 6 hipóteses de confirmação via SMTP.
-            </p>
-          </div>
-          <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
-            <input
-              type="email"
-              value={simTargetEmail}
-              onChange={(e) => setSimTargetEmail(e.target.value)}
-              placeholder="E-mail de teste (ex: contato@triangulofotoclub.com.br)"
-              className="bg-stone-950 border border-white/15 rounded px-3 py-1.5 text-xs text-white placeholder-zinc-500 focus:outline-none focus:border-brand-red font-mono w-full sm:w-64"
-            />
-            <button
-              onClick={() => handleSimulateEmails("all")}
-              disabled={simulatingHypothesis !== null}
-              className="bg-brand-red hover:bg-brand-red/90 text-white font-mono text-xs font-bold px-3 py-1.5 rounded transition-all flex items-center justify-center gap-1.5 shrink-0 disabled:opacity-50 cursor-pointer"
-            >
-              <Play size={12} fill="currentColor" />
-              {simulatingHypothesis === "all" ? "Disparando..." : "Disparar TODAS as 6 Hipóteses"}
-            </button>
-          </div>
-        </div>
-
-        {/* Buttons Grid for Individual Hypotheses */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 pt-1">
-          <button
-            onClick={() => handleSimulateEmails("welcome")}
-            disabled={simulatingHypothesis !== null}
-            className="p-2.5 bg-stone-950 border border-white/10 hover:border-brand-red/50 rounded text-left transition-all group cursor-pointer disabled:opacity-50"
-          >
-            <div className="flex items-center justify-between mb-1">
-              <span className="text-[10px] font-mono text-brand-red font-bold uppercase">HIPÓTESE 1</span>
-              {simulatingHypothesis === "welcome" ? <RefreshCw size={12} className="animate-spin text-brand-red" /> : <Send size={12} className="text-zinc-500 group-hover:text-brand-red" />}
-            </div>
-            <div className="text-xs font-bold text-white group-hover:text-stone-100">1. Boas-Vindas & Cadastro</div>
-            <div className="text-[10px] text-zinc-400 mt-0.5">Confirmação de conta + Alerta de novo usuário ao Admin</div>
-          </button>
-
-          <button
-            onClick={() => handleSimulateEmails("booking_pending")}
-            disabled={simulatingHypothesis !== null}
-            className="p-2.5 bg-stone-950 border border-white/10 hover:border-amber-500/50 rounded text-left transition-all group cursor-pointer disabled:opacity-50"
-          >
-            <div className="flex items-center justify-between mb-1">
-              <span className="text-[10px] font-mono text-amber-400 font-bold uppercase">HIPÓTESE 2</span>
-              {simulatingHypothesis === "booking_pending" ? <RefreshCw size={12} className="animate-spin text-amber-400" /> : <FileText size={12} className="text-zinc-500 group-hover:text-amber-400" />}
-            </div>
-            <div className="text-xs font-bold text-white group-hover:text-stone-100">2. Nova Reserva (Contrato PDF)</div>
-            <div className="text-[10px] text-zinc-400 mt-0.5">Sinal pendente R$ 100 + Contrato PDF em anexo</div>
-          </button>
-
-          <button
-            onClick={() => handleSimulateEmails("payment_approved")}
-            disabled={simulatingHypothesis !== null}
-            className="p-2.5 bg-stone-950 border border-white/10 hover:border-emerald-500/50 rounded text-left transition-all group cursor-pointer disabled:opacity-50"
-          >
-            <div className="flex items-center justify-between mb-1">
-              <span className="text-[10px] font-mono text-emerald-400 font-bold uppercase">HIPÓTESE 3</span>
-              {simulatingHypothesis === "payment_approved" ? <RefreshCw size={12} className="animate-spin text-emerald-400" /> : <CheckCircle2 size={12} className="text-zinc-500 group-hover:text-emerald-400" />}
-            </div>
-            <div className="text-xs font-bold text-white group-hover:text-stone-100">3. Baixa Automática / Sinal Pago</div>
-            <div className="text-[10px] text-zinc-400 mt-0.5">InfinitePay Webhook: Status 'Pagamento Aprovado' 🔴</div>
-          </button>
-
-          <button
-            onClick={() => handleSimulateEmails("booking_cancelled")}
-            disabled={simulatingHypothesis !== null}
-            className="p-2.5 bg-stone-950 border border-white/10 hover:border-red-500/50 rounded text-left transition-all group cursor-pointer disabled:opacity-50"
-          >
-            <div className="flex items-center justify-between mb-1">
-              <span className="text-[10px] font-mono text-red-400 font-bold uppercase">HIPÓTESE 4</span>
-              {simulatingHypothesis === "booking_cancelled" ? <RefreshCw size={12} className="animate-spin text-red-400" /> : <AlertTriangle size={12} className="text-zinc-500 group-hover:text-red-400" />}
-            </div>
-            <div className="text-xs font-bold text-white group-hover:text-stone-100">4. Cancelamento de Reserva</div>
-            <div className="text-[10px] text-zinc-400 mt-0.5">Notificação de desocupação + Cláusula 9ª do Contrato</div>
-          </button>
-
-          <button
-            onClick={() => handleSimulateEmails("security_report")}
-            disabled={simulatingHypothesis !== null}
-            className="p-2.5 bg-stone-950 border border-white/10 hover:border-blue-500/50 rounded text-left transition-all group cursor-pointer disabled:opacity-50"
-          >
-            <div className="flex items-center justify-between mb-1">
-              <span className="text-[10px] font-mono text-blue-400 font-bold uppercase">HIPÓTESE 5</span>
-              {simulatingHypothesis === "security_report" ? <RefreshCw size={12} className="animate-spin text-blue-400" /> : <ShieldCheck size={12} className="text-zinc-500 group-hover:text-blue-400" />}
-            </div>
-            <div className="text-xs font-bold text-white group-hover:text-stone-100">5. Relatório de Segurança</div>
-            <div className="text-[10px] text-zinc-400 mt-0.5">Auditoria mensal, rate limit & Firestore backups</div>
-          </button>
-
-          <button
-            onClick={() => handleSimulateEmails("performance_report")}
-            disabled={simulatingHypothesis !== null}
-            className="p-2.5 bg-stone-950 border border-white/10 hover:border-purple-500/50 rounded text-left transition-all group cursor-pointer disabled:opacity-50"
-          >
-            <div className="flex items-center justify-between mb-1">
-              <span className="text-[10px] font-mono text-purple-400 font-bold uppercase">HIPÓTESE 6</span>
-              {simulatingHypothesis === "performance_report" ? <RefreshCw size={12} className="animate-spin text-purple-400" /> : <BarChart2 size={12} className="text-zinc-500 group-hover:text-purple-400" />}
-            </div>
-            <div className="text-xs font-bold text-white group-hover:text-stone-100">6. Métricas Comercial & Performance</div>
-            <div className="text-[10px] text-zinc-400 mt-0.5">Relatório de faturamento bruto e arrecadação ao gestor</div>
-          </button>
-        </div>
-
-        {/* Live Simulation Log */}
-        {simulationLogs.length > 0 && (
-          <div className="bg-stone-950 border border-white/10 rounded p-3 font-mono text-[11px] space-y-1.5 max-h-36 overflow-y-auto">
-            <div className="text-[10px] text-zinc-500 uppercase tracking-widest border-b border-white/5 pb-1 mb-1">
-              Console de Disparo em Tempo Real
-            </div>
-            {simulationLogs.slice(0, 5).map((log, idx) => (
-              <div key={idx} className={`flex items-start gap-2 ${log.type === "success" ? "text-emerald-400" : log.type === "error" ? "text-red-400" : "text-zinc-300"}`}>
-                <span className="text-zinc-600 shrink-0">[{log.time}]</span>
-                <span>{log.text}</span>
-              </div>
-            ))}
-          </div>
-        )}
-      </div>
-
-      {/* Main Charts Row 1: Monthly Trend & Photographer Frequency */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        
-        {/* Monthly Revenue & Booking Count Chart */}
-        <div className="bg-stone-900 border border-white/10 p-4 sm:p-5 rounded space-y-4">
-          <div className="flex items-center justify-between border-b border-white/5 pb-3">
-            <h5 className="font-mono text-xs font-bold text-white uppercase tracking-wider flex items-center gap-2">
-              <TrendingUp size={14} className="text-emerald-400 shrink-0" /> Ocupação & Faturamento Mensal
+      {/* 4. Main Answer Row: Single-Scale Honest Trend Chart + Day-of-Week Peak */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+        {/* Main Trend (7 cols) */}
+        <div className="lg:col-span-7 bg-stone-900/90 border border-white/10 rounded-xl p-4 sm:p-5 space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <h5 className="text-xs font-semibold text-zinc-200 flex items-center gap-2">
+              <TrendingUp size={15} className="text-emerald-400" />
+              Evolução Mensal
             </h5>
-            <span className="text-[9px] font-mono text-zinc-500 uppercase">Valores em R$</span>
+            <div className="inline-flex bg-stone-950 p-0.5 rounded-lg border border-white/10 text-[11px] self-start sm:self-auto">
+              {(
+                [
+                  { id: "receita", label: "Receita (R$)" },
+                  { id: "locacoes", label: "Locações" },
+                  { id: "horas", label: "Horas" },
+                ] as const
+              ).map((m) => (
+                <button
+                  key={m.id}
+                  type="button"
+                  onClick={() => setTrendMetric(m.id)}
+                  className={`px-2.5 py-1 rounded-md font-medium transition-colors cursor-pointer ${
+                    trendMetric === m.id ? "bg-white/10 text-white" : "text-zinc-500 hover:text-zinc-200"
+                  }`}
+                >
+                  {m.label}
+                </button>
+              ))}
+            </div>
           </div>
 
-          <div className="h-64 sm:h-72 w-full pt-2">
-            {showSkeleton ? (
-              <div className="h-full w-full flex flex-col justify-between p-4 animate-pulse bg-white/[0.02] rounded border border-white/5">
-                <div className="flex justify-between items-end h-40 gap-2 pt-6">
-                  {Array.from({ length: 7 }).map((_, i) => (
-                    <div key={i} className="w-full bg-white/10 rounded-t" style={{ height: `${30 + (i % 4) * 20}%` }}></div>
-                  ))}
-                </div>
-                <div className="h-3 w-full bg-white/5 rounded"></div>
-              </div>
-            ) : monthlyData.length === 0 ? (
-              <div className="h-full flex items-center justify-center text-zinc-500 text-xs font-mono border border-dashed border-white/10 rounded p-6">
-                Sem dados suficientes no período selecionado.
+          <div className="h-64 w-full">
+            {monthlyData.length === 0 ? (
+              <div className="h-full flex items-center justify-center text-zinc-500 text-xs border border-dashed border-white/10 rounded-lg">
+                Sem locações válidas no período selecionado.
               </div>
             ) : (
               <ResponsiveContainer width="100%" height="100%">
-                <AreaChart data={monthlyData} margin={{ top: 10, right: 10, left: -20, bottom: 0 }}>
+                <AreaChart data={monthlyData} margin={{ top: 8, right: 8, left: -12, bottom: 0 }}>
                   <defs>
-                    <linearGradient id="colorReceita" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="5%" stopColor="#10b981" stopOpacity={0.8}/>
-                      <stop offset="95%" stopColor="#10b981" stopOpacity={0}/>
-                    </linearGradient>
-                    <linearGradient id="colorLocacoes" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="5%" stopColor="#d93838" stopOpacity={0.8}/>
-                      <stop offset="95%" stopColor="#d93838" stopOpacity={0}/>
+                    <linearGradient id="trianguloTrendGrad" x1="0" y1="0" x2="0" y2="1">
+                      <stop offset="5%" stopColor={trendMetric === "receita" ? "#10b981" : "#d93838"} stopOpacity={0.35} />
+                      <stop offset="95%" stopColor={trendMetric === "receita" ? "#10b981" : "#d93838"} stopOpacity={0} />
                     </linearGradient>
                   </defs>
-                  <CartesianGrid strokeDasharray="3 3" stroke="#333" />
-                  <XAxis dataKey="month" stroke="#888" tick={{ fontSize: 10 }} />
-                  <YAxis stroke="#888" tick={{ fontSize: 10 }} />
-                  <Tooltip 
-                    contentStyle={{ backgroundColor: "#1c1917", borderColor: "#444", borderRadius: "4px", fontSize: "11px", color: "#fff" }}
-                    formatter={(value: any, name: any) => [
-                      name === "receita" ? `R$ ${Number(value).toFixed(2)}` : `${value} locações`,
-                      name === "receita" ? "Receita Total" : "Locações"
-                    ]}
+                  <CartesianGrid strokeDasharray="3 3" stroke="#27272a" vertical={false} />
+                  <XAxis dataKey="month" stroke="#71717a" tick={{ fontSize: 11 }} axisLine={false} tickLine={false} />
+                  <YAxis
+                    stroke="#71717a"
+                    tick={{ fontSize: 11 }}
+                    axisLine={false}
+                    tickLine={false}
+                    tickFormatter={(v) => (trendMetric === "receita" ? formatCompactCurrency(Number(v)) : `${v}`)}
                   />
-                  <Legend wrapperStyle={{ fontSize: "10px", paddingTop: "10px" }} />
-                  <Area type="monotone" dataKey="receita" name="Receita (R$)" stroke="#10b981" fillOpacity={1} fill="url(#colorReceita)" />
-                  <Area type="monotone" dataKey="locacoes" name="Nº Locações" stroke="#d93838" fillOpacity={1} fill="url(#colorLocacoes)" />
+                  <Tooltip
+                    contentStyle={{
+                      backgroundColor: "#0c0a09",
+                      borderColor: "#27272a",
+                      borderRadius: "8px",
+                      fontSize: "12px",
+                      color: "#fff",
+                    }}
+                    formatter={(_v: any, _n: any, item: any) => {
+                      const p = item?.payload;
+                      if (!p) return ["—", ""];
+                      return [
+                        `${formatCurrencyExact(p.receita)} · ${p.locacoes} res. · ${p.horas}h`,
+                        p.month,
+                      ];
+                    }}
+                  />
+                  <Area
+                    type="monotone"
+                    dataKey={trendMetric}
+                    stroke={trendMetric === "receita" ? "#10b981" : "#d93838"}
+                    strokeWidth={2}
+                    fillOpacity={1}
+                    fill="url(#trianguloTrendGrad)"
+                  />
                 </AreaChart>
               </ResponsiveContainer>
             )}
           </div>
         </div>
 
-        {/* Top Photographers Frequency Chart */}
-        <div className="bg-stone-900 border border-white/10 p-4 sm:p-5 rounded space-y-4">
-          <div className="flex items-center justify-between border-b border-white/5 pb-3">
-            <h5 className="font-mono text-xs font-bold text-white uppercase tracking-wider flex items-center gap-2">
-              <Users size={14} className="text-amber-400 shrink-0" /> Frequência de Uso por Fotógrafos
+        {/* Day of Week Peak (5 cols) — Lit Bar for Peak, Quiet Grey for Others */}
+        <div className="lg:col-span-5 bg-stone-900/90 border border-white/10 rounded-xl p-4 sm:p-5 space-y-4">
+          <div className="flex items-center justify-between">
+            <h5 className="text-xs font-semibold text-zinc-200 flex items-center gap-2">
+              <Calendar size={15} className="text-zinc-400" />
+              Demanda por Dia da Semana
             </h5>
-            <span className="text-[9px] font-mono text-zinc-500 uppercase">Top 6 Mais Ativos</span>
+            <span className="text-[10px] font-mono text-zinc-500">Destaque = pico</span>
           </div>
 
-          <div className="h-64 sm:h-72 w-full pt-2">
-            {showSkeleton ? (
-              <div className="h-full w-full flex flex-col justify-around p-4 animate-pulse bg-white/[0.02] rounded border border-white/5">
-                {Array.from({ length: 5 }).map((_, i) => (
-                  <div key={i} className="flex items-center gap-3">
-                    <div className="h-3 w-16 bg-white/10 rounded"></div>
-                    <div className="h-4 bg-white/15 rounded" style={{ width: `${40 + (i % 3) * 20}%` }}></div>
+          <div className="h-64 w-full">
+            <ResponsiveContainer width="100%" height="100%">
+              <BarChart data={dayOfWeekData} margin={{ top: 8, right: 4, left: -24, bottom: 0 }}>
+                <CartesianGrid strokeDasharray="3 3" stroke="#27272a" vertical={false} />
+                <XAxis dataKey="day" stroke="#71717a" tick={{ fontSize: 11 }} axisLine={false} tickLine={false} />
+                <YAxis stroke="#71717a" tick={{ fontSize: 11 }} axisLine={false} tickLine={false} allowDecimals={false} />
+                <Tooltip
+                  cursor={{ fill: "rgba(255,255,255,0.03)" }}
+                  contentStyle={{
+                    backgroundColor: "#0c0a09",
+                    borderColor: "#27272a",
+                    borderRadius: "8px",
+                    fontSize: "12px",
+                    color: "#fff",
+                  }}
+                  formatter={(value: any) => [`${value} reserva(s)`, "Demanda"]}
+                />
+                <Bar dataKey="reservas" radius={[4, 4, 0, 0]}>
+                  {dayOfWeekData.map((entry, idx) => (
+                    <Cell key={idx} fill={entry.isPeak ? "#d93838" : "#3f3f46"} />
+                  ))}
+                </Bar>
+              </BarChart>
+            </ResponsiveContainer>
+          </div>
+        </div>
+      </div>
+
+      {/* 4.5. Weekly Occupancy Heatmap (Dia × Turno) */}
+      <div className="bg-stone-900/90 border border-white/10 rounded-xl p-4 sm:p-5 space-y-3.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h5 className="text-xs font-semibold text-zinc-200 flex items-center gap-2">
+            <Clock size={15} strokeWidth={1.75} aria-hidden="true" className="text-zinc-400 shrink-0" />
+            Mapa de Calor de Ocupação (Dia × Turno)
+          </h5>
+          <div className="flex items-center gap-3 text-[10px] font-mono text-zinc-400">
+            <span className="inline-flex items-center gap-1">
+              <span className="w-2.5 h-2.5 rounded-xs bg-stone-950 border border-white/10 inline-block" />
+              Livre
+            </span>
+            <span className="inline-flex items-center gap-1">
+              <span className="w-2.5 h-2.5 rounded-xs bg-emerald-500/25 border border-emerald-500/40 inline-block" />
+              Ativo
+            </span>
+            <span className="inline-flex items-center gap-1">
+              <span className="w-2.5 h-2.5 rounded-xs bg-brand-red/40 border border-brand-red/70 inline-block" />
+              Pico
+            </span>
+          </div>
+        </div>
+
+        <div className="overflow-x-auto">
+          <div className="min-w-[520px] space-y-1.5">
+            {/* Column Headers */}
+            <div className="grid grid-cols-8 gap-1.5 text-[10px] font-mono text-zinc-500">
+              <div className="px-2 py-1 uppercase">Turno</div>
+              {occupancyHeatmap.days.map((day) => (
+                <div key={day} className="text-center py-1 font-semibold text-zinc-400">
+                  {day}
+                </div>
+              ))}
+            </div>
+
+            {/* Shift Rows */}
+            {occupancyHeatmap.shifts.map((shift, sIdx) => (
+              <div key={shift.id} className="grid grid-cols-8 gap-1.5 items-center">
+                <div className="px-2 py-1.5 rounded-md bg-stone-950/60 border border-white/5">
+                  <span className="block text-[11px] font-mono font-semibold text-zinc-200 tabular-nums leading-tight">
+                    {shift.label}
+                  </span>
+                  <span className="block text-[9px] font-mono text-zinc-500 leading-tight">
+                    {shift.sub}
+                  </span>
+                </div>
+
+                {occupancyHeatmap.matrix[sIdx].map((cell) => {
+                  const ratio =
+                    occupancyHeatmap.maxHours > 0 ? cell.hours / occupancyHeatmap.maxHours : 0;
+                  const cellTone =
+                    cell.hours === 0
+                      ? "bg-stone-950/70 border-white/5 text-zinc-600"
+                      : ratio > 0.72
+                      ? "bg-brand-red/35 border-brand-red/60 text-white font-bold"
+                      : ratio > 0.35
+                      ? "bg-emerald-500/25 border-emerald-500/40 text-emerald-100 font-semibold"
+                      : "bg-emerald-500/12 border-emerald-500/20 text-emerald-200";
+
+                  return (
+                    <div
+                      key={`${shift.id}-${cell.day}`}
+                      title={`${cell.day} (${shift.label}): ${cell.hours}h locadas · ${cell.sessions} reserva(s)`}
+                      className={`h-11 rounded-md border flex flex-col items-center justify-center font-mono tabular-nums transition-colors ${cellTone}`}
+                    >
+                      {cell.hours === 0 ? (
+                        <span className="text-xs">—</span>
+                      ) : (
+                        <>
+                          <span className="text-xs leading-none">{cell.hours}h</span>
+                          <span className="text-[9px] opacity-75 leading-none mt-1">
+                            {cell.sessions}x
+                          </span>
+                        </>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            ))}
+          </div>
+        </div>
+      </div>
+
+      {/* 5. Ranked Breakdowns Row: Package Mix + Top Photographers (Slim 3px Share Bars, Tabular Numbers) */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+        {/* Package Tier Mix (5 cols) */}
+        <div className="lg:col-span-5 bg-stone-900/90 border border-white/10 rounded-xl p-4 sm:p-5 space-y-4">
+          <div className="flex items-center justify-between">
+            <h5 className="text-xs font-semibold text-zinc-200 flex items-center gap-2">
+              <Award size={15} className="text-zinc-400" />
+              Mix de Pacotes
+            </h5>
+            <span className="text-[10px] font-mono text-zinc-500">Por duração</span>
+          </div>
+
+          <div className="space-y-3.5">
+            {packageBreakdown.map((tier) => (
+              <div key={tier.key} className="space-y-1.5">
+                <div className="flex items-center justify-between text-xs gap-2">
+                  <span className="text-zinc-200 font-medium truncate">{tier.label}</span>
+                  <div className="flex items-center gap-3 font-mono tabular-nums shrink-0">
+                    <span className="text-zinc-400">{tier.count} ({tier.sharePct.toFixed(0)}%)</span>
+                    <span className="text-emerald-400 font-semibold w-20 text-right">
+                      {formatCompactCurrency(tier.revenue)}
+                    </span>
+                  </div>
+                </div>
+                {/* Slim 3px rounded share bar */}
+                <div className="h-[3px] w-full bg-white/5 rounded-full overflow-hidden">
+                  <div
+                    className="h-full rounded-full bg-emerald-500/80 transition-all duration-300"
+                    style={{ width: `${Math.max(tier.sharePct, tier.count > 0 ? 4 : 0)}%` }}
+                  />
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+
+        {/* Top Photographers Leaderboard (7 cols) */}
+        <div className="lg:col-span-7 bg-stone-900/90 border border-white/10 rounded-xl p-4 sm:p-5 space-y-4">
+          <div className="flex items-center justify-between">
+            <h5 className="text-xs font-semibold text-zinc-200 flex items-center gap-2">
+              <Users size={15} className="text-zinc-400" />
+              Clientes Mais Frequentes
+            </h5>
+            <span className="text-[10px] font-mono text-zinc-500">Top 6 · Receita & Horas</span>
+          </div>
+
+          {topPhotographers.length === 0 ? (
+            <div className="py-10 text-center text-xs text-zinc-500 border border-dashed border-white/10 rounded-lg">
+              Sem histórico de clientes no período.
+            </div>
+          ) : (
+            <div className="space-y-3">
+              {topPhotographers.map((p) => {
+                const initials = p.name
+                  .split(/\s+/)
+                  .slice(0, 2)
+                  .map((w) => w[0]?.toUpperCase() || "")
+                  .join("");
+                return (
+                  <div key={p.email} className="space-y-1.5">
+                    <div className="flex items-center justify-between gap-3 text-xs">
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <div className="w-7 h-7 rounded-full bg-stone-800 border border-white/10 text-zinc-200 font-mono text-[10px] font-bold flex items-center justify-center shrink-0">
+                          {initials || "?"}
+                        </div>
+                        <div className="min-w-0">
+                          <span className="text-zinc-100 font-medium block truncate">{p.name}</span>
+                          <span className="text-[10px] font-mono text-zinc-500 block truncate">{p.email}</span>
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-3 font-mono tabular-nums shrink-0 text-right">
+                        <span className="text-zinc-400">{p.reservas}x · {p.horas}h</span>
+                        <span className="text-white font-semibold w-24">
+                          {formatCurrencyExact(p.gastoTotal)}
+                        </span>
+                      </div>
+                    </div>
+                    <div className="h-[3px] w-full bg-white/5 rounded-full overflow-hidden">
+                      <div
+                        className="h-full rounded-full bg-zinc-400/70 transition-all duration-300"
+                        style={{ width: `${Math.max(p.sharePct, 4)}%` }}
+                      />
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* 6. Collapsible SMTP Email Simulator (Out of the way of the primary metrics view) */}
+      <div className="bg-stone-900/70 border border-white/10 rounded-xl overflow-hidden">
+        <button
+          type="button"
+          onClick={() => setShowSimulator((prev) => !prev)}
+          aria-expanded={showSimulator}
+          className="w-full px-4 py-3.5 flex items-center justify-between text-left hover:bg-white/[0.02] transition-colors cursor-pointer"
+        >
+          <div className="flex items-center gap-2.5">
+            <Mail size={15} className="text-zinc-400" />
+            <span className="text-xs font-semibold text-zinc-200">
+              Central de Simulação de E-mails SMTP (6 Hipóteses)
+            </span>
+          </div>
+          <ChevronDown
+            size={16}
+            className={`text-zinc-400 transition-transform ${showSimulator ? "rotate-180" : ""}`}
+          />
+        </button>
+
+        {showSimulator && (
+          <div className="p-4 sm:p-5 border-t border-white/10 space-y-4">
+            <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+              <input
+                type="email"
+                value={simTargetEmail}
+                onChange={(e) => setSimTargetEmail(e.target.value)}
+                placeholder="E-mail de teste (ex: contato@triangulofotoclub.com.br)"
+                className="bg-stone-950 border border-white/15 rounded-lg px-3 py-2 text-xs text-white placeholder-zinc-500 focus:outline-none focus:border-brand-red font-mono flex-1"
+              />
+              <button
+                type="button"
+                onClick={() => handleSimulateEmails("all")}
+                disabled={simulatingHypothesis !== null}
+                className="bg-brand-red hover:bg-red-600 text-white text-xs font-semibold px-4 py-2 rounded-lg transition-colors inline-flex items-center justify-center gap-1.5 shrink-0 disabled:opacity-50 cursor-pointer"
+              >
+                <Play size={12} fill="currentColor" />
+                {simulatingHypothesis === "all" ? "Disparando..." : "Disparar Todas (6)"}
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+              {[
+                { key: "welcome", label: "1. Boas-Vindas & Cadastro", icon: Send },
+                { key: "booking_pending", label: "2. Nova Reserva (PDF)", icon: FileText },
+                { key: "payment_approved", label: "3. Sinal Pago (Webhook)", icon: CheckCircle2 },
+                { key: "booking_cancelled", label: "4. Cancelamento", icon: AlertTriangle },
+                { key: "security_report", label: "5. Relatório Segurança", icon: ShieldCheck },
+                { key: "performance_report", label: "6. Relatório Métricas", icon: BarChart2 },
+              ].map((h) => {
+                const Icon = h.icon;
+                return (
+                  <button
+                    key={h.key}
+                    type="button"
+                    onClick={() => handleSimulateEmails(h.key)}
+                    disabled={simulatingHypothesis !== null}
+                    className="p-3 bg-stone-950 border border-white/10 hover:border-white/25 rounded-lg text-left transition-colors flex items-center justify-between gap-2 cursor-pointer disabled:opacity-50"
+                  >
+                    <span className="text-xs font-medium text-zinc-200">{h.label}</span>
+                    {simulatingHypothesis === h.key ? (
+                      <RefreshCw size={13} className="animate-spin text-brand-red shrink-0" />
+                    ) : (
+                      <Icon size={13} className="text-zinc-500 shrink-0" />
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+
+            {simulationLogs.length > 0 && (
+              <div className="bg-stone-950 border border-white/10 rounded-lg p-3 font-mono text-[11px] space-y-1 max-h-32 overflow-y-auto">
+                {simulationLogs.slice(0, 5).map((log, idx) => (
+                  <div
+                    key={idx}
+                    className={
+                      log.type === "success"
+                        ? "text-emerald-400"
+                        : log.type === "error"
+                        ? "text-red-400"
+                        : "text-zinc-300"
+                    }
+                  >
+                    [{log.time}] {log.text}
                   </div>
                 ))}
               </div>
-            ) : photographerFrequencyData.length === 0 ? (
-              <div className="h-full flex items-center justify-center text-zinc-500 text-xs font-mono border border-dashed border-white/10 rounded p-6">
-                Sem histórico de fotógrafos no período.
-              </div>
-            ) : (
-              <ResponsiveContainer width="100%" height="100%">
-                <BarChart layout="vertical" data={photographerFrequencyData} margin={{ top: 5, right: 15, left: -10, bottom: 5 }}>
-                  <CartesianGrid strokeDasharray="3 3" stroke="#333" />
-                  <XAxis type="number" stroke="#888" tick={{ fontSize: 10 }} />
-                  <YAxis type="category" dataKey="name" stroke="#888" tick={{ fontSize: 10 }} width={85} />
-                  <Tooltip 
-                    contentStyle={{ backgroundColor: "#1c1917", borderColor: "#444", borderRadius: "4px", fontSize: "11px", color: "#fff" }}
-                    formatter={(value: any, name: any, item: any) => [
-                      `${value} reserva(s) • Total R$ ${item.payload.gastoTotal.toFixed(2)}`,
-                      "Frequência"
-                    ]}
-                  />
-                  <Bar dataKey="reservas" name="Nº Reservas" fill="#f59e0b" radius={[0, 4, 4, 0]}>
-                    {photographerFrequencyData.map((entry, index) => (
-                      <Cell key={`cell-${index}`} fill={COLORS[index % COLORS.length]} />
-                    ))}
-                  </Bar>
-                </BarChart>
-              </ResponsiveContainer>
             )}
           </div>
-        </div>
-
-      </div>
-
-      {/* Charts Row 2: Space Occupancy Distribution & Day of Week */}
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-        
-        {/* Space Occupancy Pie Chart */}
-        <div className="bg-stone-900 border border-white/10 p-4 sm:p-5 rounded space-y-4 lg:col-span-1">
-          <div className="flex items-center justify-between border-b border-white/5 pb-3">
-            <h5 className="font-mono text-xs font-bold text-white uppercase tracking-wider flex items-center gap-2">
-              <PieIcon size={14} className="text-brand-red shrink-0" /> Ocupação por Espaço
-            </h5>
-          </div>
-
-          <div className="h-60 sm:h-64 w-full flex items-center justify-center">
-            {showSkeleton ? (
-              <div className="h-full w-full flex items-center justify-center p-4 animate-pulse">
-                <div className="w-32 h-32 rounded-full border-4 border-white/10 border-t-white/30 animate-spin"></div>
-              </div>
-            ) : spaceDistributionData.length === 0 ? (
-              <div className="text-zinc-500 text-xs font-mono border border-dashed border-white/10 rounded p-6 w-full text-center">Sem dados de espaço.</div>
-            ) : (
-              <ResponsiveContainer width="100%" height="100%">
-                <PieChart>
-                  <Pie
-                    data={spaceDistributionData}
-                    cx="50%"
-                    cy="50%"
-                    innerRadius={40}
-                    outerRadius={70}
-                    paddingAngle={4}
-                    dataKey="value"
-                  >
-                    {spaceDistributionData.map((entry, index) => (
-                      <Cell key={`cell-${index}`} fill={COLORS[index % COLORS.length]} />
-                    ))}
-                  </Pie>
-                  <Tooltip 
-                    contentStyle={{ backgroundColor: "#1c1917", borderColor: "#444", borderRadius: "4px", fontSize: "11px", color: "#fff" }}
-                    formatter={(value: any) => [`${value} reservas`, "Quantidade"]}
-                  />
-                  <Legend wrapperStyle={{ fontSize: "10px" }} />
-                </PieChart>
-              </ResponsiveContainer>
-            )}
-          </div>
-        </div>
-
-        {/* Day of Week Bar Chart */}
-        <div className="bg-stone-900 border border-white/10 p-4 sm:p-5 rounded space-y-4 lg:col-span-2">
-          <div className="flex items-center justify-between border-b border-white/5 pb-3">
-            <h5 className="font-mono text-xs font-bold text-white uppercase tracking-wider flex items-center gap-2">
-              <Calendar size={14} className="text-blue-400 shrink-0" /> Distribuição de Reservas por Dia da Semana
-            </h5>
-            <span className="text-[9px] font-mono text-zinc-500 uppercase">Pico de Demanda</span>
-          </div>
-
-          <div className="h-60 sm:h-64 w-full pt-2">
-            {showSkeleton ? (
-              <div className="h-full w-full flex items-end justify-between p-4 gap-2 animate-pulse bg-white/[0.02] rounded border border-white/5">
-                {Array.from({ length: 7 }).map((_, i) => (
-                  <div key={i} className="w-full bg-white/10 rounded-t" style={{ height: `${20 + (i * 12) % 65}%` }}></div>
-                ))}
-              </div>
-            ) : (
-              <ResponsiveContainer width="100%" height="100%">
-                <BarChart data={dayOfWeekData} margin={{ top: 10, right: 10, left: -20, bottom: 0 }}>
-                  <CartesianGrid strokeDasharray="3 3" stroke="#333" />
-                  <XAxis dataKey="day" stroke="#888" tick={{ fontSize: 10 }} />
-                  <YAxis stroke="#888" tick={{ fontSize: 10 }} />
-                  <Tooltip 
-                    contentStyle={{ backgroundColor: "#1c1917", borderColor: "#444", borderRadius: "4px", fontSize: "11px", color: "#fff" }}
-                    formatter={(value: any) => [`${value} reservas agendadas`, "Demanda"]}
-                  />
-                  <Bar dataKey="reservas" name="Reservas" fill="#3b82f6" radius={[4, 4, 0, 0]} />
-                </BarChart>
-              </ResponsiveContainer>
-            )}
-          </div>
-        </div>
-
+        )}
       </div>
     </div>
   );

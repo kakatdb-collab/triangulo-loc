@@ -9,8 +9,10 @@ import StudioMap from "./StudioMap";
 import SEOFAQ from "./SEOFAQ";
 import { db, doc, onSnapshot } from "../lib/firebase";
 import { DEFAULT_MARKETING_SETTINGS, trackConversionEvent } from "../lib/analytics";
+import { useBrandingSettings, FALLBACK_LOGO_URL } from "../lib/branding";
 
 export default function Footer() {
+  const branding = useBrandingSettings();
   const [reviewUrl, setReviewUrl] = useState<string>(DEFAULT_MARKETING_SETTINGS.googleBusinessReviewUrl!);
 
   useEffect(() => {
@@ -47,9 +49,15 @@ export default function Footer() {
           <div className="lg:col-span-4 space-y-6">
             <div className="flex items-center gap-3">
               <img
-                src="https://i.postimg.cc/bvrMr15X/logo-triangulo-fotoclube-negativo-PNG.png"
+                src={branding.logoUrl}
                 alt="Logo Triângulo"
                 referrerPolicy="no-referrer"
+                onError={(e) => {
+                  const img = e.currentTarget;
+                  if (!img.src.endsWith(FALLBACK_LOGO_URL)) {
+                    img.src = FALLBACK_LOGO_URL;
+                  }
+                }}
                 className="h-9 w-auto object-contain"
               />
               <div className="flex flex-col">
@@ -63,14 +71,15 @@ export default function Footer() {
             </div>
 
             <p className="text-zinc-400 font-sans text-xs sm:text-sm font-light leading-relaxed max-w-sm">
-              O Triângulo é um <strong className="text-white hover:text-[#d93838] transition-colors font-medium">estúdio de locação barato no centro de São Paulo</strong> desenhado para fotógrafos, diretores de arte, criadores de conteúdo e agências modernas. Infraestrutura de ponta com excelente custo-benefício.
+              O Triângulo é o <strong className="text-white hover:text-[#d93838] transition-colors font-medium">estúdio mais barato e completo no centro de São Paulo</strong> — 90m² em prédio histórico no Largo do Paissandu com fundo infinito em U, quarto cênico, cenários, varanda, banheiro, copa e privacidade total para fotos, gravação de clipes e produção de conteúdo.
             </p>
 
             <div className="flex gap-4">
               <a 
                 href="https://www.instagram.com/triangulofotoclub/" 
                 target="_blank" 
-                rel="noopener noreferrer" 
+                rel="noopener noreferrer"
+                aria-label="Instagram oficial do Triângulo Estúdio"
                 className="w-9 h-9 rounded-sm bg-stone-900 border border-white/5 flex items-center justify-center text-zinc-400 hover:text-white hover:border-[#d93838] hover:bg-[#d93838]/5 transition-all duration-300"
               >
                 <Instagram size={14} />
@@ -78,15 +87,17 @@ export default function Footer() {
               <a 
                 href="https://www.youtube.com/@Daluz_jef" 
                 target="_blank" 
-                rel="noopener noreferrer" 
+                rel="noopener noreferrer"
+                aria-label="YouTube oficial do Triângulo Estúdio (@Daluz_jef)"
                 className="w-9 h-9 rounded-sm bg-stone-900 border border-white/5 flex items-center justify-center text-zinc-400 hover:text-white hover:border-[#d93838] hover:bg-[#d93838]/5 transition-all duration-300"
               >
                 <Youtube size={14} />
               </a>
               <a 
-                href="https://behance.net" 
+                href="https://trianguloestudio.online/" 
                 target="_blank" 
-                rel="noopener noreferrer" 
+                rel="noopener noreferrer"
+                aria-label="Site oficial Triângulo Estúdio"
                 className="w-9 h-9 rounded-sm bg-stone-900 border border-white/5 flex items-center justify-center text-zinc-400 hover:text-white hover:border-[#d93838] hover:bg-[#d93838]/5 transition-all duration-300"
               >
                 <Compass size={14} />
@@ -161,10 +172,10 @@ export default function Footer() {
                 <div>
                   <span className="block font-semibold text-white">E-mail Corporativo:</span>
                   <a 
-                    href="mailto:contato@triangulofotoclub.com" 
+                    href="mailto:contato@triangulofotoclub.com.br" 
                     className="text-zinc-400 text-xs hover:text-[#d93838] transition-colors font-mono"
                   >
-                    contato@triangulofotoclub.com
+                    contato@triangulofotoclub.com.br
                   </a>
                 </div>
               </li>
@@ -188,12 +199,29 @@ export default function Footer() {
             <p>© {new Date().getFullYear()} Triângulo Estúdio Fotoclub. Todos os direitos reservados.</p>
           </div>
 
-          <div className="flex items-center gap-6">
-            <span className="hover:text-zinc-300 transition-colors cursor-pointer">Termos de Uso</span>
-            <span className="hover:text-zinc-300 transition-colors cursor-pointer">Privacidade</span>
+          <div className="flex flex-wrap items-center gap-4 sm:gap-6">
+            <a href="/estudio-fotografico-barato-centro-sp" className="hover:text-zinc-300 transition-colors">
+              Estúdio Barato Centro SP
+            </a>
+            <a href="/estudio-para-clipes-centro-sp" className="hover:text-zinc-300 transition-colors">
+              Estúdio para Clipes
+            </a>
+            <a href="/coworking-fotografico-sao-paulo" className="hover:text-zinc-300 transition-colors">
+              Coworking SP
+            </a>
+            <a
+              href="https://triangulofotoclub.com.br/locacao/estudio/pdf%20locac%CC%A7a%CC%83o.pdf"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="hover:text-zinc-300 transition-colors"
+            >
+              Regras & Termos
+            </a>
             <button
+              type="button"
               onClick={handleScrollToTop}
-              className="flex items-center gap-1 bg-stone-900 border border-white/5 text-zinc-400 hover:text-white px-3 py-1.5 rounded transition-transform cursor-pointer hover:-translate-y-0.5 active:translate-y-0 rounded"
+              aria-label="Voltar ao topo da página"
+              className="flex items-center gap-1 bg-stone-900 border border-white/5 text-zinc-400 hover:text-white px-3 py-1.5 rounded transition-transform cursor-pointer hover:-translate-y-0.5 active:translate-y-0"
             >
               Topo
               <ArrowUp size={12} />

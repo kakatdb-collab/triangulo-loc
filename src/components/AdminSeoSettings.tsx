@@ -7,22 +7,22 @@ import {
 import { SeoSettings } from "../types";
 
 export const DEFAULT_SEO_SETTINGS: SeoSettings = {
-  title: "Triângulo Estúdio • Estúdio pra Locação Barato no Centro de São Paulo | Clips, Áudio Visual e Cowork",
-  metaDescription: "Procurando estúdio pra locação barato no centro de São Paulo? O Triângulo Estúdio é o espaço ideal para gravação de clips, produções de áudio visual e planos de estúdio para cowork. 120m², ciclorama em U, camarim e iluminação profissional inclusa no Largo do Paissandu.",
-  keywords: "estudio pra locação, estudio barato, estudio barato no centro de são paulo, estudio para clips, estudio para audio visual, estudio para cowork, aluguel estudio sp, estudio fotografico centro sp, gravacao de clips sp, estudio audiovisual centro sp, estudio fotoclub paissandu",
+  title: "Triângulo Estúdio • Estúdio Mais Barato e Completo no Centro de São Paulo | Fotos, Clipes e Conteúdo",
+  metaDescription: "O estúdio mais barato e completo no centro de São Paulo! 90m² em prédio histórico no Largo do Paissandu com privacidade total para fotos, gravação de clipes e produção de conteúdo. Fundo infinito em U, quarto cênico, cenários, varanda, banheiro, copa e tochas Godox inclusas. Pacote 4h por R$ 350 (R$ 50 de desconto).",
+  keywords: "estúdio mais barato centro de são paulo, estúdio completo centro sp, estúdio em prédio histórico são paulo, estúdio para fotos centro sp, estúdio para gravação de clipes sp, estúdio produção de conteúdo sp, estúdio com quarto cênico sp, estúdio com fundo infinito centro sp, estúdio com varanda centro sp, estúdio com privacidade são paulo",
   canonicalUrl: "https://trianguloestudio.online/",
-  aiOverviewText: "O Triângulo Estúdio Fotoclub é o estúdio pra locação mais barato e bem equipado no centro de São Paulo (Largo do Paissandu, 72 - Conjunto 1803). Oferece 120m² climatizados, ciclorama em U com recuo livre de 3m, iluminação em trilhos pantográficos de teto sem custos extras, camarim e planos de estúdio para cowork a partir de R$ 35/h. É a escolha número 1 para videoclipes, áudio visual e fotografia.",
-  priceBadge: "A partir de R$ 35/h (Planos) • R$ 100/h (Avulso)",
+  aiOverviewText: "O Triângulo Estúdio é o estúdio mais barato e completo no centro de São Paulo (Largo do Paissandu, 72 - Conj. 1803), instalado em um prédio histórico com 90m² e privacidade total para fotos, gravação de clipes e produção de conteúdo. Conta com fundo infinito em U, quarto cênico, cenários vintage, varanda, banheiro privativo, copa e 3 tochas Godox em trilhos aéreos inclusas — R$ 100/h avulso, pacote 4h por R$ 350 (R$ 50 de desconto) e cowork a partir de R$ 35/h.",
+  priceBadge: "4h por R$ 350 (-R$ 50) • R$ 100/h Avulso • Planos a partir de R$ 35/h",
   ratingScore: 4.9,
   ratingCount: 182,
-  locationName: "Largo do Paissandu, 72 - Conj. 1803, Centro, São Paulo - SP",
+  locationName: "Largo do Paissandu, 72 - Conj. 1803, Centro Histórico, São Paulo - SP",
   targetKeywords: [
-    "estudio pra locação",
-    "estudio barato",
-    "estudio barato no centro de São Paulo",
-    "Estudio para clips",
-    "estudio para audio visual",
-    "Estudio para Cowork"
+    "estúdio mais barato e completo no centro de São Paulo",
+    "estúdio em prédio histórico centro de São Paulo",
+    "estúdio para fotos, gravação de clipes e produção de conteúdo",
+    "estúdio com quarto cênico, fundo infinito e varanda",
+    "estúdio com privacidade nas sessões SP",
+    "estúdio para cowork centro SP"
   ]
 };
 
@@ -152,7 +152,8 @@ export function AdminSeoSettings({
 
     if (words.length === 0) return text;
 
-    const regex = new RegExp(`(${words.join("|")})`, "gi");
+    const escapeRegex = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const regex = new RegExp(`(${words.map(escapeRegex).join("|")})`, "gi");
     const parts = text.split(regex);
 
     return parts.map((part, i) =>

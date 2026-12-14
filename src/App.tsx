@@ -10,122 +10,82 @@ import Concept from "./components/Concept";
 import Spaces from "./components/Spaces";
 import Pricing from "./components/Pricing";
 import Footer from "./components/Footer";
-import CustomerPanel from "./components/CustomerPanel";
 import AnalyticsTracker from "./components/AnalyticsTracker";
+import MobileStickyCta from "./components/MobileStickyCta";
+import PromotionsShowcase from "./components/PromotionsShowcase";
+import ProductionsShowcase from "./components/ProductionsShowcase";
+import WhatsAppFloat from "./components/WhatsAppFloat";
+import ScrollProgressBar from "./components/ScrollProgressBar";
 import { Booking } from "./types";
-import { db, doc, getDoc, updateDoc, collection, addDoc } from "./lib/firebase";
 
-// Lazy-load below-the-fold elements for faster initial paint and lower bundle size
+const SEO_LANDING_ROUTES: Record<string, { title: string; description: string; badge: string; headline: string; ctaHref: string; ctaLabel: string }> = {
+  "/estudio-para-clipes-centro-sp": {
+    title: "Estúdio para Gravação de Clipes no Centro de São Paulo | Triângulo Estúdio (90m²)",
+    description: "Estúdio barato e completo para gravação de clipes musicais e produção audiovisual em prédio histórico no Centro de SP. Fundo infinito em U, quarto cênico, varanda, privacidade total e 4h por R$ 350 (-R$ 50).",
+    badge: "Gravação de Clipes & Audiovisual • Centro SP",
+    headline: "Estúdio de 90m² em prédio histórico pronto para videoclipes: fundo infinito em U, trilhos aéreos, blackout total e privacidade.",
+    ctaHref: "#reservar",
+    ctaLabel: "Simular Diária de Clipe",
+  },
+  "/estudio-fotografico-barato-centro-sp": {
+    title: "Estúdio Fotográfico Barato e Completo no Centro de São Paulo | Triângulo Estúdio",
+    description: "Alugue o estúdio fotográfico mais barato e completo do Centro de SP: 90m² no Largo do Paissandu com fundo infinito, quarto cênico vintage, varanda, banheiro, copa e tochas Godox inclusas. Pacote 4h por R$ 350.",
+    badge: "Estúdio Fotográfico Barato • Largo do Paissandu",
+    headline: "90m² com fundo infinito, quarto cênico, cenários vintage, varanda, banheiro e copa — R$ 100/h ou 4h por R$ 350 (R$ 50 OFF).",
+    ctaHref: "#espacos",
+    ctaLabel: "Ver Fotos por Ambiente",
+  },
+  "/coworking-fotografico-sao-paulo": {
+    title: "Coworking Fotográfico no Centro de São Paulo a partir de R$ 35/h | Triângulo Estúdio",
+    description: "Planos mensais de estúdio coworking no centro de São Paulo para fotógrafos, videomakers e criadores de conteúdo. 90m² em prédio histórico com equipamentos Godox inclusos.",
+    badge: "Coworking Criativo & Fotográfico • SP",
+    headline: "Tenha sua sede fixa em prédio histórico no centro de SP com banco de horas a partir de R$ 35/h e estrutura completa.",
+    ctaHref: "#planos",
+    ctaLabel: "Ver Planos Coworking",
+  },
+};
+
+// Lazy-load heavy and below-the-fold modules for fast initial paint and small initial bundle
 const BookingSystem = lazy(() => import("./components/BookingSystem"));
 const Testimonials = lazy(() => import("./components/Testimonials"));
+const CustomerPanel = lazy(() => import("./components/CustomerPanel"));
 
 export default function App() {
   const [selectedSpaceId, setSelectedSpaceId] = useState<string>("prisma");
   const [isPanelOpen, setIsPanelOpen] = useState(false);
   const [bookingToPay, setBookingToPay] = useState<Booking | null>(null);
+  const [paymentNotice, setPaymentNotice] = useState<string | null>(null);
 
-  // Check for successful payment callback on mount
+  const normalizedPath = typeof window !== "undefined" ? window.location.pathname.replace(/\/+$/, "") || "/" : "/";
+  const activeLanding = SEO_LANDING_ROUTES[normalizedPath] || null;
+
+  useEffect(() => {
+    if (!activeLanding) return;
+    document.title = activeLanding.title;
+    const metaDesc = document.querySelector('meta[name="description"]');
+    if (metaDesc) metaDesc.setAttribute("content", activeLanding.description);
+    const canonical = document.querySelector('link[rel="canonical"]');
+    if (canonical) canonical.setAttribute("href", `https://trianguloestudio.online${normalizedPath}`);
+  }, [activeLanding, normalizedPath]);
+
+  // Handle InfinitePay redirect notice (actual payment confirmation is validated server-side via webhook)
   useEffect(() => {
     const urlParams = new URLSearchParams(window.location.search);
     const paySuccess = urlParams.get("paySuccess") === "true";
     const bookingId = urlParams.get("bookingId") || urlParams.get("order_nsu");
     const planId = urlParams.get("planId");
-    const cycleMonths = urlParams.get("cycleMonths") || "3";
-    const txId = urlParams.get("transaction_nsu") || "IPY-SUCCESS";
 
     if (paySuccess) {
-      // Clean query parameters from URL to maintain pristine navigation state
       window.history.replaceState({}, document.title, window.location.pathname);
 
       if (bookingId && bookingId.startsWith("TR-")) {
-        const confirmBookingPayment = async () => {
-          try {
-            const bookingRef = doc(db, "bookings", bookingId);
-            const snap = await getDoc(bookingRef);
-            if (snap.exists()) {
-              const bookingData = snap.data() as Booking;
-
-              // Update booking status in Firestore
-              await updateDoc(bookingRef, {
-                status: "Reservada" as const,
-                depositPaid: true,
-                paymentTxId: txId
-              });
-
-              // Send confirmation emails using SMTP API
-              try {
-                await fetch("/api/send-booking-email", {
-                  method: "POST",
-                  headers: { "Content-Type": "application/json" },
-                  body: JSON.stringify({
-                    clientEmail: bookingData.clientEmail,
-                    clientName: bookingData.clientName,
-                    clientPhone: bookingData.clientPhone,
-                    bookingId: bookingData.id,
-                    spaceName: bookingData.spaceName,
-                    date: bookingData.date,
-                    timeSlot: bookingData.timeSlot,
-                    totalPrice: bookingData.totalPrice,
-                    depositPaid: true,
-                    status: "Reservada"
-                  })
-                });
-              } catch (err) {
-                console.error("SMTP callback trigger failed:", err);
-              }
-
-              // Create notification in chat
-              await addDoc(collection(db, "messages"), {
-                id: "notif-" + Date.now(),
-                senderId: "admin",
-                senderName: "Sistema Triângulo",
-                recipientId: bookingData.userId || "guest",
-                text: `✅ Pagamento via InfinitePay CONFIRMADO para a Reserva #${bookingData.id}! Sua data está garantida na agenda.`,
-                createdAt: new Date().toISOString()
-              });
-
-              alert(`Parabéns! O pagamento da Reserva #${bookingId} foi confirmado via InfinitePay e seus dados de locação estão garantidos!`);
-            }
-          } catch (err) {
-            console.error("Callback payment update failed:", err);
-          }
-        };
-        confirmBookingPayment();
+        setPaymentNotice(
+          `Retorno de pagamento recebido para a Reserva #${bookingId}. Assim que o InfinitePay confirmar a transação via webhook, o status será atualizado automaticamente no seu painel.`
+        );
       } else if (planId) {
-        const confirmPlanPayment = async () => {
-          try {
-            // Update current user's plan in Firestore if logged in
-            // We can fetch user profile or save it directly
-            const storedUserStr = localStorage.getItem("triangulo_user");
-            if (storedUserStr) {
-              const userObj = JSON.parse(storedUserStr);
-              if (userObj?.uid) {
-                const userRef = doc(db, "users", userObj.uid);
-                await updateDoc(userRef, {
-                  currentPlan: planId,
-                  planCycle: cycleMonths,
-                  planStatus: "active",
-                  planStartDate: new Date().toISOString(),
-                  planTxId: txId
-                });
-
-                // Add message to chat
-                await addDoc(collection(db, "messages"), {
-                  id: "notif-" + Date.now(),
-                  senderId: "admin",
-                  senderName: "Sistema Triângulo",
-                  recipientId: userObj.uid,
-                  text: `🎉 Parabéns! Sua assinatura do Plano de Coworking ${planId.toUpperCase()} (${cycleMonths} meses) foi confirmada via InfinitePay! Seu desconto de assinante já está ativo.`,
-                  createdAt: new Date().toISOString()
-                });
-              }
-            }
-            alert(`Sua assinatura do Plano ${planId.toUpperCase()} (${cycleMonths} meses) foi ativada com sucesso via InfinitePay!`);
-          } catch (err) {
-            console.error("Callback plan update failed:", err);
-          }
-        };
-        confirmPlanPayment();
+        setPaymentNotice(
+          `Retorno de pagamento recebido para o Plano ${planId.toUpperCase()}. Assim que o InfinitePay confirmar a transação via webhook, seu benefício será ativado automaticamente.`
+        );
       }
     }
   }, []);
@@ -156,9 +116,50 @@ export default function App() {
   };
 
   return (
-    <div className="bg-[#181818] min-h-screen text-white overflow-x-hidden selection:bg-brand-red selection:text-white">
+    <div className="bg-[#181818] min-h-screen text-white overflow-x-hidden selection:bg-brand-red selection:text-white transition-colors duration-300">
+      {/* Top Scroll Progress Bar */}
+      <ScrollProgressBar />
+
       {/* Header static/fixed navigation */}
       <Navbar />
+
+      {activeLanding && (
+        <div className="bg-stone-950 border-b border-brand-red/30 pt-24 pb-4 px-4">
+          <div className="max-w-7xl mx-auto flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="space-y-1">
+              <span className="inline-block text-[10px] font-mono uppercase tracking-widest text-brand-red font-bold">
+                {activeLanding.badge}
+              </span>
+              <p className="text-xs sm:text-sm text-zinc-200 font-medium">
+                {activeLanding.headline}
+              </p>
+            </div>
+            <a
+              href={activeLanding.ctaHref}
+              className="inline-flex items-center justify-center bg-brand-red hover:bg-red-600 text-white font-mono text-[11px] uppercase tracking-wider font-bold px-4 py-2 rounded-lg shrink-0 transition-colors"
+            >
+              {activeLanding.ctaLabel}
+            </a>
+          </div>
+        </div>
+      )}
+
+      {paymentNotice && (
+        <div
+          role="status"
+          className="fixed bottom-4 right-4 z-50 max-w-md bg-stone-900 border border-emerald-500/40 text-zinc-100 p-4 rounded-lg shadow-2xl flex items-start gap-3"
+        >
+          <p className="text-xs leading-relaxed">{paymentNotice}</p>
+          <button
+            type="button"
+            onClick={() => setPaymentNotice(null)}
+            aria-label="Fechar aviso de pagamento"
+            className="text-zinc-400 hover:text-white text-xs font-mono shrink-0 cursor-pointer"
+          >
+            ✕
+          </button>
+        </div>
+      )}
 
       {/* Hero Header Section */}
       <Hero />
@@ -168,6 +169,12 @@ export default function App() {
 
       {/* Spaces catalog */}
       <Spaces onSelectSpace={handleSelectSpace} />
+
+      {/* Real Productions Showcase */}
+      <ProductionsShowcase />
+
+      {/* Promotions & Loyalty Showcase (10h Free + Refer a Friend + 4h Discount) */}
+      <PromotionsShowcase />
 
       {/* Pricing / Coworking Plans Section */}
       <Pricing />
@@ -202,18 +209,37 @@ export default function App() {
       {/* Footer & Contact */}
       <Footer />
 
-      {/* Global Client & Administrative Management Panel */}
-      <CustomerPanel 
-        isOpen={isPanelOpen} 
-        onClose={() => {
-          setIsPanelOpen(false);
-          setBookingToPay(null);
-        }} 
-        initialBookingToPay={bookingToPay}
-      />
+      {/* Global Client & Administrative Management Panel (lazy-loaded only when opened) */}
+      {isPanelOpen && (
+        <Suspense
+          fallback={
+            <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center">
+              <div className="flex flex-col items-center gap-3">
+                <div className="w-10 h-10 border-4 border-zinc-800 border-t-brand-red rounded-full animate-spin" />
+                <p className="text-zinc-300 font-mono text-xs uppercase tracking-widest">Carregando Painel...</p>
+              </div>
+            </div>
+          }
+        >
+          <CustomerPanel
+            isOpen={isPanelOpen}
+            onClose={() => {
+              setIsPanelOpen(false);
+              setBookingToPay(null);
+            }}
+            initialBookingToPay={bookingToPay}
+          />
+        </Suspense>
+      )}
 
       {/* Real-time Marketing & Analytics Tracker (GA4, Google Ads, Meta Pixel, Google Business) */}
       <AnalyticsTracker />
+
+      {/* Mobile Sticky Conversion Bar */}
+      <MobileStickyCta />
+
+      {/* Smart Floating WhatsApp Button */}
+      <WhatsAppFloat />
     </div>
   );
 }

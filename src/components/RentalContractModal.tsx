@@ -7,6 +7,25 @@ import React, { useRef, useState } from "react";
 import { X, Printer, CheckCircle, ShieldCheck, FileText, Download, Building, User, Calendar, Clock, Camera, CreditCard, AlertCircle, Loader2, Shield } from "lucide-react";
 import { Booking } from "../types";
 import jsPDF from "jspdf";
+import { useBrandingSettings, FALLBACK_LOGO_URL } from "../lib/branding";
+
+async function loadImageAsDataUrl(url: string): Promise<string | null> {
+  if (!url) return null;
+  if (url.startsWith("data:image/")) return url;
+  try {
+    const res = await fetch(url, { mode: "cors" });
+    if (!res.ok) return null;
+    const blob = await res.blob();
+    return await new Promise<string | null>((resolve) => {
+      const reader = new FileReader();
+      reader.onloadend = () => resolve(typeof reader.result === "string" ? reader.result : null);
+      reader.onerror = () => resolve(null);
+      reader.readAsDataURL(blob);
+    });
+  } catch {
+    return null;
+  }
+}
 
 interface RentalContractModalProps {
   booking: Booking | null;
@@ -17,6 +36,7 @@ interface RentalContractModalProps {
 export default function RentalContractModal({ booking, isOpen, onClose }: RentalContractModalProps) {
   const contractRef = useRef<HTMLDivElement>(null);
   const [isGeneratingPDF, setIsGeneratingPDF] = useState(false);
+  const branding = useBrandingSettings();
 
   if (!isOpen || !booking) return null;
 
@@ -127,16 +147,35 @@ export default function RentalContractModal({ booking, isOpen, onClose }: Rental
       doc.setFillColor(217, 56, 56);
       doc.rect(0, 38, pageWidth, 2, "F");
 
+      // Logo Triângulo no canto superior esquerdo
+      const logoDataUrl = await loadImageAsDataUrl(branding.contractLogoUrl || branding.logoUrl);
+      const textStartX = margin + 24;
+      if (logoDataUrl) {
+        try {
+          const imgFormat = logoDataUrl.includes("image/jpeg") ? "JPEG" : "PNG";
+          doc.addImage(logoDataUrl, imgFormat, margin, 8, 20, 20);
+        } catch {
+          // Vector triangle fallback
+          doc.setDrawColor(255, 255, 255);
+          doc.setLineWidth(1.2);
+          doc.triangle(margin + 10, 9, margin + 2, 26, margin + 18, 26, "S");
+        }
+      } else {
+        doc.setDrawColor(255, 255, 255);
+        doc.setLineWidth(1.2);
+        doc.triangle(margin + 10, 9, margin + 2, 26, margin + 18, 26, "S");
+      }
+
       doc.setTextColor(255, 255, 255);
       doc.setFont("helvetica", "bold");
-      doc.setFontSize(15);
-      doc.text("ESTÚDIO TRIÂNGULO FOTOCLUB", margin, 14);
+      doc.setFontSize(14);
+      doc.text("ESTÚDIO TRIÂNGULO FOTOCLUB", textStartX, 14);
 
       doc.setFont("helvetica", "normal");
       doc.setFontSize(8);
       doc.setTextColor(180, 180, 180);
-      doc.text("Largo do Paissandu, 72 • Conj. 801/1803 • Centro Histórico, São Paulo - SP", margin, 20);
-      doc.text("CPF/CNPJ: 23.068.107/881 / 17.351.213/0001-60 • contato@triangulofotoclub.com.br", margin, 25);
+      doc.text("Largo do Paissandu, 72 • Conj. 801/1803 • Centro Histórico, São Paulo - SP", textStartX, 20);
+      doc.text("CNPJ: 17.351.213/0001-60 • contato@triangulofotoclub.com.br", textStartX, 25);
 
       // Stamp Top Right
       doc.setFont("helvetica", "bold");
@@ -175,7 +214,7 @@ export default function RentalContractModal({ booking, isOpen, onClose }: Rental
 
       doc.setFontSize(8);
       doc.setTextColor(40, 40, 40);
-      const qualifText = `Pelo presente instrumento particular, de um lado, como LOCADOR(A), Jeferson Souza Gomes / Triângulo Fotoclub, CPF/CNPJ 23068107881 / 17.351.213/0001-60, com endereço em Largo Paissandu, 72, conj 1803/801, São Paulo - SP; e, de outro lado, como LOCATÁRIO(A):`;
+      const qualifText = `Pelo presente instrumento particular, de um lado, como LOCADOR(A), Triângulo Fotoclub, CNPJ 17.351.213/0001-60, com endereço em Largo do Paissandu, 72, conj. 1803/801, Centro Histórico, São Paulo - SP; e, de outro lado, como LOCATÁRIO(A):`;
       const splitQualif = doc.splitTextToSize(qualifText, contentWidth - 6);
       doc.text(splitQualif, margin + 3, y + 6);
 
@@ -223,8 +262,8 @@ export default function RentalContractModal({ booking, isOpen, onClose }: Rental
           text: `As partes reconhecem expressamente que a presente contratação possui natureza exclusiva de locação de espaço, inexistindo entre elas qualquer relação societária, associação, parceria comercial, representação, franquia, mandato, prestação subordinada de serviços ou vínculo empregatício de qualquer natureza.\nParágrafo 1º: O(A) LOCATÁRIO(A) exercerá suas atividades por sua conta, risco e exclusiva responsabilidade.\nParágrafo 2º: A locação não gera vínculo empregatício entre o(a) LOCADOR(A) e o(a) LOCATÁRIO(A) ou seus prepostos e colaboradores.\nParágrafo 3º: O(A) LOCADOR(A) não responde por atrasos, falhas, vícios, danos ou prejuízos decorrentes das atividades do(a) LOCATÁRIO(A).\nParágrafo 4º: Os valores pagos correspondem exclusivamente ao preço da locação do ESPAÇO.\nParágrafo 5º: Todos os tributos e encargos trabalhistas ou fiscais decorrentes da atividade profissional do(a) LOCATÁRIO(A) serão de sua responsabilidade exclusiva.`
         },
         {
-          title: "CLÁUSULA 3ª – PRAZO",
-          text: `A locação vigorará pelo período indicado neste instrumento ou no respectivo agendamento, encerrando-se automaticamente ao término do horário contratado.`
+          title: "CLÁUSULA 3ª – PRAZO, HORÁRIO AGENDADO E PONTUALIDADE (IMPORTANTE)",
+          text: `A locação vigorará pelo período indicado neste instrumento ou no respectivo agendamento, encerrando-se automaticamente ao término do horário contratado.\nATENÇÃO: O HORÁRIO DA LOCAÇÃO CONTA RIGOROSAMENTE A PARTIR DO HORÁRIO AGENDADO. ATRASOS NA CHEGADA DO(A) LOCATÁRIO(A), MODELOS OU EQUIPE NÃO SERÃO DESCONTADOS NEM COMPENSADOS AO FINAL DO PERÍODO CONTRATADO.`
         },
         {
           title: "CLÁUSULA 4ª – PREÇO E FORMA DE PAGAMENTO",
@@ -244,11 +283,11 @@ export default function RentalContractModal({ booking, isOpen, onClose }: Rental
         },
         {
           title: "CLÁUSULA 8ª – IMAGENS, DIREITOS DE IMAGEM E REDES SOCIAIS",
-          text: `O(A) LOCADOR(A) não possui responsabilidade pela captação ou uso de imagens produzidas pelo(a) LOCATÁRIO(A). O(A) LOCATÁRIO(A) declara obterá sob sua responsabilidade as autorizações e cessões de uso de imagem de modelos e clientes.`
+          text: `O(A) LOCADOR(A) não possui responsabilidade pela captação ou uso de imagens produzidas pelo(a) LOCATÁRIO(A). O(A) LOCATÁRIO(A) declara que obterá sob sua responsabilidade as autorizações e cessões de uso de imagem de modelos e clientes.`
         },
         {
-          title: "CLÁUSULA 9ª – CANCELAMENTO, MULTA E RESCISÃO",
-          text: `Em caso de cancelamento pelo(a) LOCATÁRIO(A) sem a antecedência mínima de 48h, poderá ser cobrada multa de R$ 100,00 ou retenção do sinal pago.`
+          title: "CLÁUSULA 9ª – REMARCAÇÃO, CANCELAMENTO, SALDO E RESCISÃO",
+          text: `A remarcação de agendamentos somente poderá ser solicitada com antecedência mínima de 48 (quarenta e oito) horas da data e horário contratados. Caso a solicitação de remarcação ocorra com menos de 48 horas de antecedência, o(a) LOCATÁRIO(A) perderá integralmente o valor pago na reserva (sinal). Quando solicitada dentro do prazo de 48 horas, a nova data da remarcação deverá ser utilizada dentro do período máximo de 30 (trinta) dias corridos. Em caso de cancelamento da data pelo(a) LOCATÁRIO(A), não haverá restituição ou estorno do valor da reserva (sinal), permanecendo o valor pago como saldo/crédito válido pelo período de 30 (trinta) dias corridos para reagendamento no estúdio (observada a antecedência mínima de 48 horas). O descumprimento de qualquer cláusula autoriza a rescisão imediata do contrato, sem prejuízo de perdas e danos.`
         },
         {
           title: "CLÁUSULA 10ª – DISPOSIÇÕES GERAIS",
@@ -310,15 +349,19 @@ export default function RentalContractModal({ booking, isOpen, onClose }: Rental
       doc.setTextColor(50, 50, 50);
       doc.setFontSize(7.5);
       const regRules = [
-        "1. O uso do espaço deverá respeitar rigorosamente o horário agendado.",
-        "2. Manter o ambiente limpo e organizado ao final do período contratado.",
-        "3. Proibida a realização de atividades ilícitas, perigosas ou insalubres.",
-        "4. Danos ao imóvel ou equipamentos serão cobrados do(a) locatário(a).",
-        "5. Uso de fumaça, tintas ou inflamáveis depende de autorização prévia por escrito."
+        "1. O uso do espaço deverá respeitar rigorosamente o horário agendado (atrasos não são descontados).",
+        "2. Remarcações exigem antecedência mínima de 48h (abaixo de 48h perde-se o valor da reserva) e devem ser realizadas em até 30 dias.",
+        "3. Cancelamentos de data não restituem o valor da reserva: o valor pago fica como saldo/crédito por 30 dias.",
+        "4. Manter o ambiente limpo e organizado ao final do período contratado.",
+        "5. Proibida a realização de atividades ilícitas, perigosas ou insalubres.",
+        "6. Danos ao imóvel ou equipamentos serão cobrados do(a) locatário(a).",
+        "7. Uso de fumaça, tintas ou inflamáveis depende de autorização prévia por escrito."
       ];
       for (const rule of regRules) {
-        doc.text(rule, margin, y);
-        y += 4;
+        const splitRule = doc.splitTextToSize(rule, contentWidth);
+        checkNewPage(splitRule.length * 3.8 + 2);
+        doc.text(splitRule, margin, y);
+        y += splitRule.length * 3.8 + 1;
       }
 
       y += 4;
@@ -417,18 +460,34 @@ export default function RentalContractModal({ booking, isOpen, onClose }: Rental
           className="p-6 sm:p-10 space-y-6 overflow-y-auto text-zinc-300 font-sans text-xs leading-relaxed bg-stone-950 print:bg-white print:text-black print:p-0"
         >
           
-          {/* Header Branding */}
+          {/* Header Branding with Logo Top-Left */}
           <div className="border-b border-white/10 print:border-black/20 pb-6 flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
-            <div className="space-y-1">
-              <h2 className="font-display text-xl font-black text-white print:text-black uppercase tracking-wider">
-                ESTÚDIO TRIÂNGULO FOTOCLUB
-              </h2>
-              <p className="text-[10px] text-zinc-400 print:text-gray-600 font-mono">
-                Largo do Paissandu, 72 • Conj. 801 / 1803 • Centro Histórico, São Paulo - SP • CEP 01034-010
-              </p>
-              <p className="text-[10px] text-zinc-400 print:text-gray-600 font-mono">
-                CPF/CNPJ: 23.068.107/881 / 17.351.213/0001-60 • contato@triangulofotoclub.com.br
-              </p>
+            <div className="flex items-center gap-4">
+              <div className="w-14 h-14 rounded-lg bg-stone-900 print:bg-black/90 border border-white/10 p-2 flex items-center justify-center shrink-0">
+                <img
+                  src={branding.contractLogoUrl || branding.logoUrl}
+                  alt="Logo Triângulo Estúdio"
+                  referrerPolicy="no-referrer"
+                  onError={(e) => {
+                    const img = e.currentTarget;
+                    if (!img.src.endsWith(FALLBACK_LOGO_URL)) {
+                      img.src = FALLBACK_LOGO_URL;
+                    }
+                  }}
+                  className="max-h-full max-w-full object-contain"
+                />
+              </div>
+              <div className="space-y-1">
+                <h2 className="font-display text-xl font-black text-white print:text-black uppercase tracking-wider">
+                  ESTÚDIO TRIÂNGULO FOTOCLUB
+                </h2>
+                <p className="text-[10px] text-zinc-400 print:text-gray-600 font-mono">
+                  Largo do Paissandu, 72 • Conj. 801 / 1803 • Centro Histórico, São Paulo - SP • CEP 01037-010
+                </p>
+                <p className="text-[10px] text-zinc-400 print:text-gray-600 font-mono">
+                  CNPJ: 17.351.213/0001-60 • contato@triangulofotoclub.com.br
+                </p>
+              </div>
             </div>
 
             <div className="bg-stone-900 print:bg-gray-100 p-3 rounded border border-white/5 print:border-gray-300 text-right space-y-1">
@@ -454,10 +513,21 @@ export default function RentalContractModal({ booking, isOpen, onClose }: Rental
             </p>
           </div>
 
+          {/* Highlighted Late-Arrival & Schedule Clause */}
+          <div className="bg-red-950/60 print:bg-red-50 border-2 border-brand-red p-4 rounded-lg space-y-1.5">
+            <div className="flex items-center gap-2 text-brand-red font-mono text-[11px] uppercase font-extrabold tracking-wider">
+              <AlertCircle size={16} className="shrink-0" />
+              <span>CLÁUSULA EM DESTAQUE — CONTAGEM DE HORÁRIO E ATRASOS</span>
+            </div>
+            <p className="text-xs text-white print:text-black font-semibold leading-relaxed">
+              O horário da locação conta rigorosamente a partir do horário agendado ({booking.timeSlot}). Atrasos na chegada do(a) LOCATÁRIO(A), modelos ou equipe NÃO serão descontados nem compensados ao final do período contratado.
+            </p>
+          </div>
+
           {/* Qualification of Parties */}
           <div className="bg-stone-900 print:bg-gray-50 p-4 rounded border border-white/5 print:border-gray-300 space-y-3">
             <p className="text-[11px] leading-relaxed text-zinc-300 print:text-gray-800">
-              Pelo presente instrumento particular, de um lado, como <strong>LOCADOR(A)</strong>, <strong>Jeferson Souza Gomes</strong> / <strong>Triângulo Fotoclub</strong>, inscrito(a) no CPF/CNPJ sob nº <strong>23068107881 / 17.351.213/0001-60</strong>, com endereço em Largo Paissandu, 72, conj 1803/801, São Paulo - SP; e, de outro lado, como <strong>LOCATÁRIO(A)</strong>:
+              Pelo presente instrumento particular, de um lado, como <strong>LOCADOR(A)</strong>, <strong>Triângulo Fotoclub</strong>, inscrito(a) no CNPJ sob nº <strong>17.351.213/0001-60</strong>, com endereço em Largo do Paissandu, 72, conj. 1803/801, Centro Histórico, São Paulo - SP; e, de outro lado, como <strong>LOCATÁRIO(A)</strong>:
             </p>
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-2 text-[11px]">
@@ -597,13 +667,22 @@ export default function RentalContractModal({ booking, isOpen, onClose }: Rental
               </p>
             </div>
 
-            {/* Cláusula 9 */}
-            <div className="space-y-1">
-              <h3 className="font-bold text-white print:text-black uppercase font-mono text-[11px]">
-                CLÁUSULA 9ª – CANCELAMENTO, MULTA E RESCISÃO
+            {/* Cláusula 9 - Destaque Obrigatório: Remarcação 48h, Prazo 30 dias e Cancelamento sem Restituição */}
+            <div className="space-y-2 bg-red-950/30 print:bg-red-50 border-2 border-brand-red/70 print:border-red-600 rounded-lg p-3.5">
+              <h3 className="font-bold text-brand-red print:text-red-700 uppercase font-mono text-[11px]">
+                CLÁUSULA 9ª – REMARCAÇÃO (48H / 30 DIAS), CANCELAMENTO E RESCISÃO
               </h3>
-              <p>
-                Em caso de cancelamento pelo(a) LOCATÁRIO(A) sem a antecedência mínima de 48hrs., poderá ser cobrada multa de R$ 100,00 ou retenção do sinal eventualmente pago. O descumprimento de qualquer cláusula autoriza a rescisão imediata do contrato, sem prejuízo de perdas e danos.
+              <p className="text-white print:text-black">
+                <strong>9.1. Regra de Remarcação (Antecedência Mínima de 48 horas):</strong> A remarcação do agendamento somente poderá ser realizada com <strong>antecedência mínima de 48 (quarenta e oito) horas</strong> da data e horário contratados. Caso a solicitação seja feita com menos de 48 horas de antecedência, <strong>o(a) LOCATÁRIO(A) perderá o valor pago na reserva (sinal)</strong>.
+              </p>
+              <p className="text-white print:text-black">
+                <strong>9.2. Prazo para Remarcação (30 dias):</strong> Respeitada a antecedência mínima de 48 horas, a nova data deverá ser remarcada e utilizada dentro de um período máximo de <strong>30 (trinta) dias corridos</strong>.
+              </p>
+              <p className="text-white print:text-black">
+                <strong>9.3. Cancelamento de Data (Sem Restituição — Saldo por 30 dias):</strong> Em caso de cancelamento de data pelo(a) LOCATÁRIO(A), <strong>não há restituição ou estorno do valor da reserva (sinal)</strong>. O valor pago permanecerá disponível como <strong>saldo/crédito pelo período de 30 (trinta) dias corridos</strong> para reagendamento no estúdio (desde que comunicado com pelo menos 48 horas de antecedência).
+              </p>
+              <p className="text-zinc-300 print:text-gray-800">
+                <strong>9.4. Rescisão:</strong> O descumprimento de qualquer cláusula autoriza a rescisão imediata do contrato, sem prejuízo de perdas e danos.
               </p>
             </div>
 
@@ -662,7 +741,8 @@ export default function RentalContractModal({ booking, isOpen, onClose }: Rental
               <FileText size={14} /> ANEXO II – REGULAMENTO INTERNO DO ESTÚDIO (REGRAS DE USO)
             </h3>
             <ul className="list-disc pl-4 space-y-1.5 text-[10px] text-zinc-300 print:text-gray-800 leading-normal">
-              <li>O uso do espaço deverá respeitar rigorosamente o horário agendado, incluindo montagem, atendimento, desmontagem e retirada de objetos.</li>
+              <li>O uso do espaço deverá respeitar rigorosamente o horário agendado, incluindo montagem, atendimento, desmontagem e retirada de objetos (atrasos não são descontados nem compensados).</li>
+              <li><strong>Remarcação e Cancelamento:</strong> Remarcações devem ser solicitadas com no mínimo 48 horas de antecedência (caso contrário perde-se o valor da reserva) e realizadas dentro de 30 dias. Cancelamentos de data não restituem o valor da reserva — o valor fica como saldo/crédito válido por 30 dias.</li>
               <li>O(A) locatário(a) deverá manter o ambiente limpo, organizado e em condições adequadas de uso ao final do período contratado.</li>
               <li>É proibido utilizar o estúdio para atividades ilícitas, perigosas, insalubres ou incompatíveis com a finalidade do local.</li>
               <li>Quaisquer danos ao imóvel, mobiliário, equipamentos, objetos decorativos ou instalações serão cobrados do(a) locatário(a).</li>

@@ -16,7 +16,7 @@ import {
 import { 
   auth, db, signInWithEmailAndPassword, createUserWithEmailAndPassword, 
   sendPasswordResetEmail, signOut, onAuthStateChanged, doc, setDoc, getDoc, updateDoc, deleteDoc,
-  collection, getDocs, query, where, orderBy, addDoc, onSnapshot, FirebaseUser,
+  collection, getDocs, query, where, orderBy, limit, addDoc, onSnapshot, FirebaseUser,
   handleFirestoreError, OperationType, cleanFirestoreData, uploadFileToStorage,
   googleProvider, signInWithPopup
 } from "../lib/firebase";
@@ -29,11 +29,92 @@ import { AdminSeoSettings, DEFAULT_SEO_SETTINGS } from "./AdminSeoSettings";
 import { sanitizeText, sanitizeEmail, sanitizePhone, sanitizeCpfCnpj, isSuspiciousInput } from "../lib/sanitize";
 import { formatVideoEmbedUrl } from "../lib/videoUtils";
 import { DEFAULT_PRISMA_PHOTOS } from "./Spaces";
-import { processAndOptimizeImageFile } from "../lib/imageOptimizer";
+import { processAndOptimizeImageFile, ImageOptimizationProfile } from "../lib/imageOptimizer";
+import { DEFAULT_BRANDING, BrandingSettings, applyFaviconToDocument } from "../lib/branding";
+import { CouponItem, DEFAULT_COUPONS, buildGoogleCalendarUrl } from "../lib/couponsAndCalendar";
+import {
+  ReferralRecord,
+  RewardCouponRecord,
+  generateRewardCode,
+  computeLoyaltyProgress,
+} from "../lib/promotions";
 
 // Helper function to concatenate classes cleanly
 function cn(...classes: (string | undefined | null | boolean)[]) {
   return classes.filter(Boolean).join(" ");
+}
+
+// Parse booking scheduled date (YYYY-MM-DD or DD/MM/YYYY) + start time into a sortable timestamp
+function parseBookingScheduleTime(dateStr?: string, timeSlot?: string): number {
+  if (!dateStr) return Number.MAX_SAFE_INTEGER;
+  const clean = dateStr.trim();
+  let year = 0;
+  let month = 0;
+  let day = 0;
+
+  if (/^\d{4}-\d{2}-\d{2}$/.test(clean)) {
+    const [y, m, d] = clean.split("-").map(Number);
+    year = y; month = m; day = d;
+  } else if (/^\d{2}\/\d{2}\/\d{4}$/.test(clean)) {
+    const [d, m, y] = clean.split("/").map(Number);
+    year = y; month = m; day = d;
+  } else {
+    const parsed = Date.parse(clean);
+    return isNaN(parsed) ? Number.MAX_SAFE_INTEGER : parsed;
+  }
+
+  let hours = 0;
+  let minutes = 0;
+  if (timeSlot) {
+    const timeMatch = timeSlot.match(/(\d{1,2}):(\d{2})/);
+    if (timeMatch) {
+      hours = parseInt(timeMatch[1], 10) || 0;
+      minutes = parseInt(timeMatch[2], 10) || 0;
+    }
+  }
+
+  return new Date(year, month - 1, day, hours, minutes, 0, 0).getTime();
+}
+
+function parseCreatedTime(createdAt?: string, fallbackDate?: string, fallbackSlot?: string): number {
+  if (createdAt) {
+    const clean = createdAt.trim();
+    const isoTs = Date.parse(clean);
+    if (!isNaN(isoTs)) return isoTs;
+    // Handle DD/MM/YYYY[, HH:MM:SS]
+    const brMatch = clean.match(/^(\d{2})\/(\d{2})\/(\d{4})(?:[\s,]+(\d{1,2}):(\d{2})(?::(\d{2}))?)?/);
+    if (brMatch) {
+      const [, d, m, y, hh = "0", mm = "0", ss = "0"] = brMatch;
+      return new Date(Number(y), Number(m) - 1, Number(d), Number(hh), Number(mm), Number(ss)).getTime();
+    }
+  }
+  return parseBookingScheduleTime(fallbackDate, fallbackSlot);
+}
+
+function formatBookingDateBr(dateStr?: string): string {
+  if (!dateStr) return "Data não informada";
+  const clean = dateStr.trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(clean)) {
+    const [y, m, d] = clean.split("-");
+    return `${d}/${m}/${y}`;
+  }
+  return clean;
+}
+
+function getBookingDayBadge(dateStr?: string): { label: string; className: string } | null {
+  if (!dateStr) return null;
+  const ts = parseBookingScheduleTime(dateStr, "00:00");
+  if (!isFinite(ts) || ts === Number.MAX_SAFE_INTEGER) return null;
+  const now = new Date();
+  const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const tomorrowStart = todayStart + 24 * 60 * 60 * 1000;
+  if (ts >= todayStart && ts < tomorrowStart) {
+    return { label: "HOJE", className: "bg-emerald-500/20 text-emerald-300 border-emerald-500/40" };
+  }
+  if (ts >= tomorrowStart) {
+    return { label: "AGENDADA", className: "bg-sky-500/15 text-sky-300 border-sky-500/30" };
+  }
+  return { label: "ANTERIOR", className: "bg-zinc-800 text-zinc-400 border-white/10" };
 }
 
 /**
@@ -78,21 +159,37 @@ async function compressImageFile(file: File, maxWidth = 1200, quality = 0.78): P
 }
 
 /**
- * Uploads image permanently stored in the Firestore database (site_media) with local disk caching,
- * ensuring media is never corrupted or deleted without explicit manual admin action.
+ * Uploads image permanently stored in the Firestore database (site_media) with local disk caching
+ * and automatic Sharp multi-size responsive optimization on the server (1920w/1600w, 960w mobile, 480w thumb).
  */
-async function uploadOrProcessPhoto(file: File, maxWidth = 1200, quality = 0.80): Promise<string> {
-  // 1. Compress to optimized WebP
-  const compressedBase64 = await compressImageFile(file, maxWidth, quality);
-
-  // 2. Try saving permanently via /api/admin/upload-photo (saves to Firestore site_media + server disk)
+async function uploadOrProcessPhoto(
+  file: File,
+  maxWidth = 1600,
+  quality = 0.84,
+  profile: ImageOptimizationProfile = "gallery"
+): Promise<string> {
+  // 1. Pre-optimize in browser to keep upload fast and stay well under server limits
+  let compressedBase64: string;
   try {
+    const processed = await processAndOptimizeImageFile(file, profile);
+    compressedBase64 = processed.webpUrl;
+  } catch {
+    compressedBase64 = await compressImageFile(file, maxWidth, quality);
+  }
+
+  // 2. Try saving permanently via /api/admin/upload-photo (Sharp generates 480w, 960w, desktop + Firestore site_media)
+  try {
+    const idToken = await auth.currentUser?.getIdToken().catch(() => undefined);
+    const headers: Record<string, string> = { "Content-Type": "application/json" };
+    if (idToken) headers["Authorization"] = `Bearer ${idToken}`;
+
     const res = await fetch("/api/admin/upload-photo", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers,
       body: JSON.stringify({
         imageBase64: compressedBase64,
-        filename: file.name
+        filename: file.name,
+        profile,
       })
     });
     if (res.ok) {
@@ -164,6 +261,63 @@ export default function CustomerPanel({ isOpen, onClose, initialBookingToPay, on
   const [activeTab, setActiveTab] = useState<string>("bookings");
   const [seoMarketingSubTab, setSeoMarketingSubTab] = useState<"seo" | "ads">("seo");
   const [bookingsSubTab, setBookingsSubTab] = useState<"bookings" | "analytics">("bookings");
+  const [bookingSortMode, setBookingSortMode] = useState<"latest_created" | "schedule_desc" | "schedule_asc">("latest_created");
+  const [bookingStatusFilter, setBookingStatusFilter] = useState<string>("Todas");
+  const [bookingSearchQuery, setBookingSearchQuery] = useState<string>("");
+
+  // Refine Admin Patterns: Non-blocking Toast, Inline Quick Reschedule & Bulk Selection
+  const [panelToast, setPanelToast] = useState<{ message: string; type: "success" | "error" | "info" } | null>(null);
+  const panelToastTimerRef = useRef<number | null>(null);
+  const [reschedulingId, setReschedulingId] = useState<string | null>(null);
+  const [rescheduleDate, setRescheduleDate] = useState<string>("");
+  const [rescheduleSlot, setRescheduleSlot] = useState<string>("");
+  const [rescheduleSaving, setRescheduleSaving] = useState<boolean>(false);
+  const [selectedBookingIds, setSelectedBookingIds] = useState<string[]>([]);
+  const [bulkProcessing, setBulkProcessing] = useState<boolean>(false);
+
+  const showPanelToast = (message: string, type: "success" | "error" | "info" = "success") => {
+    setPanelToast({ message, type });
+    if (panelToastTimerRef.current) {
+      window.clearTimeout(panelToastTimerRef.current);
+    }
+    panelToastTimerRef.current = window.setTimeout(() => {
+      setPanelToast(null);
+    }, 4500);
+  };
+
+  // Branding (Logo & Favicon) + Client Media Downloads
+  const [brandingSettings, setBrandingSettings] = useState<BrandingSettings>(DEFAULT_BRANDING);
+  const [brandingSaveMsg, setBrandingSaveMsg] = useState("");
+  const [isUploadingBranding, setIsUploadingBranding] = useState<string | null>(null);
+  const [downloadingAllPhotos, setDownloadingAllPhotos] = useState(false);
+  const [copiedMediaUrl, setCopiedMediaUrl] = useState<string | null>(null);
+
+  // Admin Coupons Manager
+  const [couponsList, setCouponsList] = useState<CouponItem[]>(DEFAULT_COUPONS);
+  const [newCouponCode, setNewCouponCode] = useState("");
+  const [newCouponType, setNewCouponType] = useState<"percent" | "fixed">("percent");
+  const [newCouponValue, setNewCouponValue] = useState(10);
+  const [newCouponLabel, setNewCouponLabel] = useState("");
+  const [couponSaveMsg, setCouponSaveMsg] = useState("");
+
+  // Promotions: Referrals ("Indique e Ganhe") & 10h Loyalty Rewards
+  const [myReferrals, setMyReferrals] = useState<ReferralRecord[]>([]);
+  const [allReferrals, setAllReferrals] = useState<ReferralRecord[]>([]);
+  const [myRewardCoupons, setMyRewardCoupons] = useState<RewardCouponRecord[]>([]);
+  const [allRewardCoupons, setAllRewardCoupons] = useState<RewardCouponRecord[]>([]);
+  const [friendEmailInput, setFriendEmailInput] = useState("");
+  const [friendNameInput, setFriendNameInput] = useState("");
+  const [referralMsg, setReferralMsg] = useState("");
+  const [referralSubmitting, setReferralSubmitting] = useState(false);
+
+  // Admin Manual Slot Blocking (Maintenance / Internal Event)
+  const [manualBlocks, setManualBlocks] = useState<Array<{ id: string; date: string; timeSlot: string; status?: string }>>([]);
+  const [showBlockForm, setShowBlockForm] = useState(false);
+  const [blockDate, setBlockDate] = useState("");
+  const [blockStart, setBlockStart] = useState("08:00");
+  const [blockEnd, setBlockEnd] = useState("12:00");
+  const [blockMsg, setBlockMsg] = useState("");
+  const autoIssuedMilestonesRef = useRef<Set<string>>(new Set());
 
   // Client Dashboard Bookings & Chat states
   const [myBookings, setMyBookings] = useState<Booking[]>([]);
@@ -268,16 +422,16 @@ export default function CustomerPanel({ isOpen, onClose, initialBookingToPay, on
     subtitle: "O infinito branco e iluminação profissional",
     description: "Equipado com um ciclorama(fundo infinito) de madeira branco em 'U', pé direito de 3m, Largura 3M, Profundidade 3M e mais 3 metros de recuo, trás ainda uma estrutura aérea de trilhos para iluminação. Perfeito para editoriais de moda, campanhas publicitárias de grande porte, videoclipes e produções que necessitam de fundo infinito ou iluminação técnica avançada.",
     hourlyRate: 100,
-    halfDayRate: 400,
+    halfDayRate: 350,
     fullDayRate: 700,
     capacity: 15,
     area: "90m²",
     features: [
       "Trilhos aéreos",
-      "3 Tochas de estudio Godox com modificadores.",
+      "3 Tochas de estúdio Godox com modificadores.",
       "Cortinas Blackout",
       "Copa",
-      "Camarim (usando o ambiente do quarto cencio como camarim)."
+      "Camarim (usando o ambiente do quarto cênico como camarim)."
     ],
     manualUrl: "https://triangulofotoclub.com.br/locacao/estudio/pdf%20locac%CC%A7a%CC%83o.pdf",
     manualTitle: "Baixe nosso Manual",
@@ -300,7 +454,7 @@ export default function CustomerPanel({ isOpen, onClose, initialBookingToPay, on
   const [newSpaceSubtitle, setNewSpaceSubtitle] = useState("");
   const [newSpaceDesc, setNewSpaceDesc] = useState("");
   const [newSpaceHourly, setNewSpaceHourly] = useState(100);
-  const [newSpaceHalfDay, setNewSpaceHalfDay] = useState(400);
+  const [newSpaceHalfDay, setNewSpaceHalfDay] = useState(350);
   const [newSpaceFullDay, setNewSpaceFullDay] = useState(700);
   const [newSpaceCapacity, setNewSpaceCapacity] = useState(15);
   const [newSpaceArea, setNewSpaceArea] = useState("90m²");
@@ -318,9 +472,9 @@ export default function CustomerPanel({ isOpen, onClose, initialBookingToPay, on
 
   // Admin Simulator & Assets/Hardware Control
   const [simulatorHourly, setSimulatorHourly] = useState(100);
-  const [simulatorHalfDay, setSimulatorHalfDay] = useState(400);
+  const [simulatorHalfDay, setSimulatorHalfDay] = useState(350);
   const [simulatorFullDay, setSimulatorFullDay] = useState(700);
-  const [infinitePayHandle, setInfinitePayHandle] = useState("triangulofotoclub");
+  const [infinitePayHandle, setInfinitePayHandle] = useState("daluz_jef");
   const [equipments, setEquipments] = useState<Equipment[]>([]);
   const [newEquipName, setNewEquipName] = useState("");
   const [newEquipCategory, setNewEquipCategory] = useState<"lighting" | "camera" | "grip" | "scenery">("lighting");
@@ -351,7 +505,10 @@ export default function CustomerPanel({ isOpen, onClose, initialBookingToPay, on
 
   const fetchBackupList = async () => {
     try {
-      const res = await fetch("/api/admin/list-backups");
+      const idToken = await auth.currentUser?.getIdToken().catch(() => undefined);
+      const res = await fetch("/api/admin/list-backups", {
+        headers: idToken ? { Authorization: `Bearer ${idToken}` } : {}
+      });
       if (res.ok) {
         const data = await res.json();
         setBackupFiles(data.backups || []);
@@ -367,7 +524,10 @@ export default function CustomerPanel({ isOpen, onClose, initialBookingToPay, on
     setBackupLoading(true);
     setBackupMsg("");
     try {
-      const res = await fetch("/api/admin/trigger-backup");
+      const idToken = await auth.currentUser?.getIdToken().catch(() => undefined);
+      const res = await fetch("/api/admin/trigger-backup", {
+        headers: idToken ? { Authorization: `Bearer ${idToken}` } : {}
+      });
       const data = await res.json();
       if (data.success) {
         const counts = data.counts || {};
@@ -434,33 +594,19 @@ export default function CustomerPanel({ isOpen, onClose, initialBookingToPay, on
 
   // Watch Auth & Firestore Real-time Listeners
   useEffect(() => {
-    const checkLocalAdmin = () => {
-      const stored = localStorage.getItem("triangulo_admin_session");
-      if (stored) {
+    let activeUnsubs: Array<() => void> = [];
+    const clearActiveListeners = () => {
+      activeUnsubs.forEach((fn) => {
         try {
-          const parsed = JSON.parse(stored);
-          if (parsed.email === "kakatdb@gmail.com" && parsed.role === "admin") {
-            const adminUser = {
-              uid: parsed.uid || "admin_kakatdb",
-              email: "kakatdb@gmail.com",
-              displayName: parsed.name || "Administrador Triângulo",
-            } as any;
-            setUser(adminUser);
-            setRole("admin");
-            setProfileName("Administrador Triângulo");
-            setActiveTab("admin-analytics");
-            setIsFullScreen(true);
-            return true;
-          }
-        } catch (e) {}
-      }
-      return false;
+          fn();
+        } catch {}
+      });
+      activeUnsubs = [];
     };
 
-    // Check if master admin session is present in localStorage
-    checkLocalAdmin();
-
     const unsubscribe = onAuthStateChanged(auth, async (currentUser) => {
+      clearActiveListeners();
+
       if (currentUser) {
         setUser(currentUser);
         // Fetch or create profile in Firestore
@@ -494,16 +640,7 @@ export default function CustomerPanel({ isOpen, onClose, initialBookingToPay, on
             phone: uPhone,
             role: userRole,
             avatarUrl: "",
-            createdAt: new Date().toLocaleDateString("pt-BR"),
-          }));
-        }
-
-        if (isAdminEmail) {
-          localStorage.setItem("triangulo_admin_session", JSON.stringify({
-            uid: currentUser.uid,
-            email: userEmail,
-            name: uName || "Administrador Triângulo",
-            role: "admin"
+            createdAt: new Date().toISOString(),
           }));
         }
 
@@ -511,7 +648,7 @@ export default function CustomerPanel({ isOpen, onClose, initialBookingToPay, on
         setProfileName(uName || "Criativo");
         setProfilePhone(uPhone);
         setProfileAvatar(uAvatar);
-        setActiveTab(userRole === "admin" ? "admin-analytics" : "bookings");
+        setActiveTab(userRole === "admin" ? "admin-bookings" : "bookings");
         if (userRole === "admin") {
           setIsFullScreen(true);
         }
@@ -527,7 +664,7 @@ export default function CustomerPanel({ isOpen, onClose, initialBookingToPay, on
             snap.forEach((doc) => {
               list.push({ id: doc.id, ...doc.data() } as Booking);
             });
-            list.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+            list.sort((a, b) => parseCreatedTime(b.createdAt, b.date, b.timeSlot) - parseCreatedTime(a.createdAt, a.date, a.timeSlot));
             setMyBookings(list);
           }, (error) => handleFirestoreError(error, OperationType.GET, "bookings"));
 
@@ -539,15 +676,30 @@ export default function CustomerPanel({ isOpen, onClose, initialBookingToPay, on
           const unsubChat = onSnapshot(chatQuery, (snap) => {
             const msgs: any[] = [];
             snap.forEach((doc) => msgs.push({ id: doc.id, ...doc.data() }));
-            msgs.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+            msgs.sort((a, b) => (a.createdAt || "").localeCompare(b.createdAt || ""));
             setChatMessages(msgs);
             setTimeout(() => chatEndRef.current?.scrollIntoView({ behavior: "smooth" }), 200);
           }, (error) => handleFirestoreError(error, OperationType.GET, "messages"));
 
-          return () => {
-            unsubBookings();
-            unsubChat();
-          };
+          activeUnsubs.push(unsubBookings, unsubChat);
+
+          const myRefQuery = query(collection(db, "referrals"), where("referrerUid", "==", currentUser.uid));
+          const unsubMyRefs = onSnapshot(myRefQuery, (snap) => {
+            const refs: ReferralRecord[] = [];
+            snap.forEach((d) => refs.push({ id: d.id, ...(d.data() as Omit<ReferralRecord, "id">) }));
+            refs.sort((a, b) => (b.createdAt || "").localeCompare(a.createdAt || ""));
+            setMyReferrals(refs);
+          }, () => {});
+
+          const myRewQuery = query(collection(db, "reward_coupons"), where("userId", "==", currentUser.uid));
+          const unsubMyRews = onSnapshot(myRewQuery, (snap) => {
+            const rews: RewardCouponRecord[] = [];
+            snap.forEach((d) => rews.push({ id: d.id, ...(d.data() as Omit<RewardCouponRecord, "id">) }));
+            rews.sort((a, b) => (b.createdAt || "").localeCompare(a.createdAt || ""));
+            setMyRewardCoupons(rews);
+          }, () => {});
+
+          activeUnsubs.push(unsubMyRefs, unsubMyRews);
         } else {
           // Admin Listeners
           // 1. All Bookings
@@ -555,7 +707,7 @@ export default function CustomerPanel({ isOpen, onClose, initialBookingToPay, on
           const unsubAllBookings = onSnapshot(allBQuery, (snap) => {
             const list: Booking[] = [];
             snap.forEach((doc) => list.push({ id: doc.id, ...doc.data() } as Booking));
-            list.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+            list.sort((a, b) => parseCreatedTime(b.createdAt, b.date, b.timeSlot) - parseCreatedTime(a.createdAt, a.date, a.timeSlot));
             setAllBookings(list);
           }, (error) => handleFirestoreError(error, OperationType.GET, "bookings"));
 
@@ -733,56 +885,57 @@ export default function CustomerPanel({ isOpen, onClose, initialBookingToPay, on
             }
           }, (error) => handleFirestoreError(error, OperationType.GET, "site_settings/seo"));
 
-          // 7. Security & Activity Logs
-          const secQuery = query(collection(db, "security_logs"), orderBy("timestamp", "desc"));
-          const unsubSec = onSnapshot(secQuery, (snap) => {
-            const list: SecurityLog[] = [];
-            snap.forEach((doc) => list.push({ id: doc.id, ...doc.data() } as SecurityLog));
-            setSecurityLogs(list);
-          }, (error) => handleFirestoreError(error, OperationType.GET, "security_logs"));
-
-          const actQuery = query(collection(db, "activity_logs"), orderBy("timestamp", "desc"));
-          const unsubAct = onSnapshot(actQuery, (snap) => {
-            const list: ActivityLog[] = [];
-            snap.forEach((doc) => list.push({ id: doc.id, ...doc.data() } as ActivityLog));
-            setActivityLogs(list);
-          }, (error) => handleFirestoreError(error, OperationType.GET, "activity_logs"));
-
-          const behQuery = query(collection(db, "behavior_logs"), orderBy("timestamp", "desc"));
-          const unsubBeh = onSnapshot(behQuery, (snap) => {
-            const list: BehaviorLog[] = [];
-            snap.forEach((doc) => list.push({ id: doc.id, ...doc.data() } as BehaviorLog));
-            setBehaviorLogs(list);
-          }, (error) => handleFirestoreError(error, OperationType.GET, "behavior_logs"));
-
-          const vitQuery = query(collection(db, "vitals_logs"), orderBy("timestamp", "desc"));
-          const unsubVit = onSnapshot(vitQuery, (snap) => {
-            const list: VitalMetricLog[] = [];
-            snap.forEach((doc) => list.push({ id: doc.id, ...doc.data() } as VitalMetricLog));
-            setVitalsLogs(list);
-          }, (error) => handleFirestoreError(error, OperationType.GET, "vitals_logs"));
+          // 7. Security & Activity Logs are subscribed lazily in a dedicated useEffect
+          // ONLY when activeTab === "admin-logs" with limit(50) to protect daily Firestore read quota.
 
           fetchBackupList();
 
-          return () => {
-            unsubAllBookings();
-            unsubUsers();
-            unsubTestimonials();
-            unsubSpaces();
-            unsubPlans();
-            unsubHero();
-            unsubConcept();
-            unsubSpaceSettings();
-            unsubSpaceGallery();
-            unsubIntegrations();
-            unsubSeo();
-            unsubSec();
-            unsubAct();
-            unsubBeh();
-            unsubVit();
-          };
+          const unsubAllRefs = onSnapshot(collection(db, "referrals"), (snap) => {
+            const refs: ReferralRecord[] = [];
+            snap.forEach((d) => refs.push({ id: d.id, ...(d.data() as Omit<ReferralRecord, "id">) }));
+            refs.sort((a, b) => (b.createdAt || "").localeCompare(a.createdAt || ""));
+            setAllReferrals(refs);
+          }, () => {});
+
+          const unsubAllRews = onSnapshot(collection(db, "reward_coupons"), (snap) => {
+            const rews: RewardCouponRecord[] = [];
+            snap.forEach((d) => rews.push({ id: d.id, ...(d.data() as Omit<RewardCouponRecord, "id">) }));
+            rews.sort((a, b) => (b.createdAt || "").localeCompare(a.createdAt || ""));
+            setAllRewardCoupons(rews);
+          }, () => {});
+
+          const unsubBlocks = onSnapshot(collection(db, "booked_slots"), (snap) => {
+            const blocks: Array<{ id: string; date: string; timeSlot: string; status?: string }> = [];
+            snap.forEach((d) => {
+              const data = d.data() as any;
+              if (d.id.startsWith("BLOCK_") || data.status === "Bloqueado") {
+                blocks.push({ id: d.id, date: data.date || "", timeSlot: data.timeSlot || "", status: data.status });
+              }
+            });
+            blocks.sort((a, b) => (b.date || "").localeCompare(a.date || ""));
+            setManualBlocks(blocks);
+          }, () => {});
+
+          activeUnsubs.push(
+            unsubAllBookings,
+            unsubUsers,
+            unsubTestimonials,
+            unsubSpaces,
+            unsubPlans,
+            unsubHero,
+            unsubConcept,
+            unsubSpaceSettings,
+            unsubSpaceGallery,
+            unsubIntegrations,
+            unsubSeo,
+            unsubAllRefs,
+            unsubAllRews,
+            unsubBlocks
+          );
         }
       } else {
+        setUser(null);
+        setRole("client");
         setMyBookings([]);
         setAllBookings([]);
         setChatMessages([]);
@@ -790,8 +943,55 @@ export default function CustomerPanel({ isOpen, onClose, initialBookingToPay, on
       setLoading(false);
     });
 
-    return () => unsubscribe();
+    return () => {
+      clearActiveListeners();
+      unsubscribe();
+    };
   }, []);
+
+  // Lazy Admin Logs Subscriptions (only when admin opens "Segurança & Backups", capped to 50 recent entries)
+  useEffect(() => {
+    if (!isOpen || role !== "admin" || activeTab !== "admin-logs") return;
+
+    const secQuery = query(collection(db, "security_logs"), orderBy("timestamp", "desc"), limit(50));
+    const unsubSec = onSnapshot(secQuery, (snap) => {
+      const list: SecurityLog[] = [];
+      snap.forEach((d) => list.push({ id: d.id, ...d.data() } as SecurityLog));
+      setSecurityLogs(list);
+    }, (error) => handleFirestoreError(error, OperationType.GET, "security_logs"));
+
+    const actQuery = query(collection(db, "activity_logs"), orderBy("timestamp", "desc"), limit(50));
+    const unsubAct = onSnapshot(actQuery, (snap) => {
+      const list: ActivityLog[] = [];
+      snap.forEach((d) => list.push({ id: d.id, ...d.data() } as ActivityLog));
+      setActivityLogs(list);
+    }, (error) => handleFirestoreError(error, OperationType.GET, "activity_logs"));
+
+    const behQuery = query(collection(db, "behavior_logs"), orderBy("timestamp", "desc"), limit(50));
+    const unsubBeh = onSnapshot(behQuery, (snap) => {
+      const list: BehaviorLog[] = [];
+      snap.forEach((d) => list.push({ id: d.id, ...d.data() } as BehaviorLog));
+      setBehaviorLogs(list);
+    }, (error) => handleFirestoreError(error, OperationType.GET, "behavior_logs"));
+
+    const vitQuery = query(collection(db, "vitals_logs"), orderBy("timestamp", "desc"), limit(50));
+    const unsubVit = onSnapshot(vitQuery, (snap) => {
+      const list: VitalMetricLog[] = [];
+      snap.forEach((d) => list.push({ id: docId(d), ...d.data() } as VitalMetricLog));
+      setVitalsLogs(list);
+    }, (error) => handleFirestoreError(error, OperationType.GET, "vitals_logs"));
+
+    function docId(d: { id: string }) {
+      return d.id;
+    }
+
+    return () => {
+      unsubSec();
+      unsubAct();
+      unsubBeh();
+      unsubVit();
+    };
+  }, [isOpen, role, activeTab]);
 
   // Admin Selected Chat
   useEffect(() => {
@@ -806,13 +1006,417 @@ export default function CustomerPanel({ isOpen, onClose, initialBookingToPay, on
     const unsubAdminChat = onSnapshot(adminChatQuery, (snap) => {
       const msgs: any[] = [];
       snap.forEach((doc) => msgs.push({ id: doc.id, ...doc.data() }));
-      msgs.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+      msgs.sort((a, b) => (a.createdAt || "").localeCompare(b.createdAt || ""));
       setAdminChatMessages(msgs);
       setTimeout(() => adminChatEndRef.current?.scrollIntoView({ behavior: "smooth" }), 200);
     });
 
     return () => unsubAdminChat();
   }, [adminSelectedUserId, role]);
+
+  // Load public studio media (photos/videos) & branding for both Clients and Admins when panel opens
+  useEffect(() => {
+    if (!isOpen) return;
+    const unsubBrand = onSnapshot(doc(db, "site_settings", "branding"), (snap) => {
+      if (snap.exists()) {
+        const d = snap.data() as Partial<BrandingSettings>;
+        setBrandingSettings({
+          logoUrl: d.logoUrl || DEFAULT_BRANDING.logoUrl,
+          contractLogoUrl: d.contractLogoUrl || d.logoUrl || DEFAULT_BRANDING.contractLogoUrl,
+          faviconUrl: d.faviconUrl || DEFAULT_BRANDING.faviconUrl,
+        });
+      }
+    });
+    const unsubPubGallery = onSnapshot(doc(db, "site_settings", "spaces_gallery"), (snap) => {
+      if (snap.exists()) {
+        const d = snap.data();
+        if (Array.isArray(d.photos) && d.photos.length > 0) {
+          setSpacePhotos(d.photos);
+        }
+      }
+    });
+    const unsubPubConcept = onSnapshot(doc(db, "site_settings", "concept"), (snap) => {
+      if (snap.exists()) {
+        const d = snap.data();
+        if (Array.isArray(d.videoUrls) && d.videoUrls.length > 0) {
+          setConceptSettings((prev: any) => ({ ...prev, videoUrls: d.videoUrls }));
+        }
+      }
+    });
+    const unsubCoupons = onSnapshot(doc(db, "site_settings", "coupons"), (snap) => {
+      if (snap.exists()) {
+        const d = snap.data();
+        if (Array.isArray(d.items)) {
+          setCouponsList(d.items);
+        }
+      }
+    });
+    return () => {
+      unsubBrand();
+      unsubPubGallery();
+      unsubPubConcept();
+      unsubCoupons();
+    };
+  }, [isOpen]);
+
+  const persistCoupons = async (updated: CouponItem[], msg: string) => {
+    setCouponsList(updated);
+    try {
+      await setDoc(doc(db, "site_settings", "coupons"), cleanFirestoreData({
+        items: updated,
+        updatedAt: new Date().toISOString(),
+      }), { merge: true });
+      setCouponSaveMsg(msg);
+      setTimeout(() => setCouponSaveMsg(""), 3000);
+    } catch (err: any) {
+      alert("Erro ao salvar cupons: " + err.message);
+    }
+  };
+
+  const handleCreateReferral = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!user) return;
+    const cleanFriendEmail = friendEmailInput.trim().toLowerCase();
+    const myEmail = (user.email || "").trim().toLowerCase();
+    if (!cleanFriendEmail || !cleanFriendEmail.includes("@")) {
+      setReferralMsg("❌ Informe um e-mail válido do seu amigo.");
+      return;
+    }
+    if (cleanFriendEmail === myEmail) {
+      setReferralMsg("❌ Você não pode indicar o seu próprio e-mail.");
+      return;
+    }
+    if (myReferrals.some((r) => r.friendEmail === cleanFriendEmail)) {
+      setReferralMsg("⚠️ Você já indicou este e-mail anteriormente.");
+      return;
+    }
+    setReferralSubmitting(true);
+    setReferralMsg("");
+    try {
+      const refId = `ref_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      await setDoc(doc(db, "referrals", refId), cleanFirestoreData({
+        referrerUid: user.uid,
+        referrerEmail: myEmail,
+        referrerName: profileName || user.displayName || myEmail,
+        friendEmail: cleanFriendEmail,
+        friendName: friendNameInput.trim() || "",
+        status: "pending",
+        createdAt: new Date().toISOString(),
+      }));
+
+      // Notify admin via email
+      try {
+        const idToken = await auth.currentUser?.getIdToken().catch(() => undefined);
+        await fetch("/api/promotions/notify-referral", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
+          },
+          body: JSON.stringify({
+            referrerName: profileName || user.displayName || myEmail,
+            friendEmail: cleanFriendEmail,
+            friendName: friendNameInput.trim(),
+          }),
+        });
+      } catch {}
+
+      setFriendEmailInput("");
+      setFriendNameInput("");
+      setReferralMsg(`✅ Indicação registrada para ${cleanFriendEmail}! Assim que seu amigo fizer a 1ª reserva, você ganha 1h grátis!`);
+    } catch (err: any) {
+      setReferralMsg("❌ Erro ao registrar indicação: " + err.message);
+    } finally {
+      setReferralSubmitting(false);
+    }
+  };
+
+  const handleExportBookingsCsv = (rows: Booking[]) => {
+    const escapeCsv = (val: unknown) => `"${String(val ?? "").replace(/"/g, '""')}"`;
+    const header = [
+      "Código",
+      "Data Agendada",
+      "Horário",
+      "Horas",
+      "Cliente",
+      "E-mail",
+      "Telefone",
+      "Espaço",
+      "Valor Total (R$)",
+      "Sinal Pago",
+      "Status",
+      "Criado Em",
+    ];
+    const lines = [
+      header.map(escapeCsv).join(";"),
+      ...rows.map((b) =>
+        [
+          b.id,
+          formatBookingDateBr(b.date),
+          b.timeSlot || "",
+          b.durationHours || 0,
+          b.clientName || "",
+          b.clientEmail || "",
+          b.clientPhone || "",
+          b.spaceName || "",
+          (b.totalPrice || 0).toFixed(2).replace(".", ","),
+          b.depositPaid ? "Sim" : "Não",
+          b.status || "",
+          b.createdAt || "",
+        ]
+          .map(escapeCsv)
+          .join(";")
+      ),
+    ];
+    const csvContent = "\uFEFF" + lines.join("\n");
+    const blob = new Blob([csvContent], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `locacoes_triangulo_${new Date().toISOString().split("T")[0]}.csv`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 1500);
+  };
+
+  const handleCreateManualBlock = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!blockDate || !blockStart || !blockEnd) return;
+    try {
+      const id = `BLOCK_${Date.now()}`;
+      await setDoc(doc(db, "booked_slots", id), cleanFirestoreData({
+        bookingId: id,
+        date: blockDate,
+        timeSlot: `${blockStart} às ${blockEnd}`,
+        spaceId: "prisma",
+        status: "Bloqueado",
+        createdAt: new Date().toISOString(),
+      }));
+      setBlockMsg(`✅ Horário ${formatBookingDateBr(blockDate)} (${blockStart} às ${blockEnd}) bloqueado na agenda!`);
+      showPanelToast(`Horário ${formatBookingDateBr(blockDate)} (${blockStart} às ${blockEnd}) bloqueado na agenda.`, "success");
+      setBlockDate("");
+      setTimeout(() => setBlockMsg(""), 4000);
+    } catch (err: any) {
+      showPanelToast("Erro ao bloquear horário: " + err.message, "error");
+    }
+  };
+
+  const handleRemoveManualBlock = async (blockId: string) => {
+    try {
+      await deleteDoc(doc(db, "booked_slots", blockId));
+      showPanelToast("Bloqueio removido da agenda.", "info");
+    } catch (err: any) {
+      showPanelToast("Erro ao remover bloqueio: " + err.message, "error");
+    }
+  };
+
+  const handleAdminIssueRewardCoupon = async (params: {
+    userId: string;
+    userEmail: string;
+    userName: string;
+    source: "referral" | "loyalty_10h";
+    referralId?: string;
+    friendEmail?: string;
+    milestoneHours?: number;
+    silent?: boolean;
+  }) => {
+    const cleanUserEmail = (params.userEmail || "").trim().toLowerCase();
+    const code = generateRewardCode(params.source === "referral" ? "INDICA" : "FID10H");
+    const label = params.source === "referral"
+      ? `1h Grátis — Indique e Ganhe (${params.friendEmail || "amigo"})`
+      : `1h Grátis — Fidelidade ${params.milestoneHours || 10}h`;
+    const nowIso = new Date().toISOString();
+
+    // 1. Try writing to reward_coupons (non-fatal if new firestore.rules aren't deployed yet)
+    try {
+      await setDoc(doc(db, "reward_coupons", code), cleanFirestoreData({
+        id: code,
+        code,
+        userId: params.userId || cleanUserEmail || "guest",
+        userEmail: cleanUserEmail || "contato@triangulofotoclub.com.br",
+        userName: params.userName || "Cliente",
+        source: params.source,
+        value: 100,
+        label,
+        active: true,
+        used: false,
+        friendEmail: params.friendEmail,
+        milestoneHours: params.milestoneHours,
+        createdAt: nowIso,
+      }));
+    } catch (rewardColErr: any) {
+      console.warn("reward_coupons write deferred (using site_settings/coupons fallback):", rewardColErr?.message);
+    }
+
+    // 2. If referral, mark as rewarded
+    if (params.referralId) {
+      try {
+        await updateDoc(doc(db, "referrals", params.referralId), cleanFirestoreData({
+          status: "rewarded",
+          rewardCouponCode: code,
+          rewardedAt: nowIso,
+        }));
+      } catch (refErr: any) {
+        console.warn("referrals status update deferred:", refErr?.message);
+      }
+    }
+
+    // 3. Always persist to site_settings/coupons (works immediately in simulator & client panel)
+    try {
+      const nextCoupons: CouponItem[] = [
+        {
+          code,
+          type: "fixed",
+          value: 100,
+          label: `${label} (${params.userName || cleanUserEmail})`,
+          active: true,
+          userId: params.userId || cleanUserEmail,
+          userEmail: cleanUserEmail,
+          source: params.source,
+          milestoneHours: params.milestoneHours,
+          friendEmail: params.friendEmail,
+        },
+        ...couponsList.filter((c) => c.code !== code),
+      ];
+      await setDoc(doc(db, "site_settings", "coupons"), cleanFirestoreData({
+        items: nextCoupons,
+        updatedAt: nowIso,
+      }), { merge: true });
+      setCouponsList(nextCoupons);
+      if (!params.silent) {
+        setCouponSaveMsg(`✅ Cupom de 1h Grátis (${code}) liberado para ${params.userName || cleanUserEmail}!`);
+        showPanelToast(`Cupom 1h Grátis (${code}) liberado para ${params.userName || cleanUserEmail}.`, "success");
+        setTimeout(() => setCouponSaveMsg(""), 5000);
+      }
+    } catch (err: any) {
+      if (!params.silent) {
+        const msg = String(err?.message || err);
+        if (msg.toLowerCase().includes("quota")) {
+          showPanelToast("Cota diária gratuita do Firestore excedida hoje. Tente após o reset diário.", "error");
+        } else {
+          showPanelToast("Erro ao salvar cupom: " + msg, "error");
+        }
+      }
+      return;
+    }
+
+    // 4. Send automated reward email to client + admin
+    try {
+      const idToken = await auth.currentUser?.getIdToken().catch(() => undefined);
+      await fetch("/api/promotions/reward-email", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
+        },
+        body: JSON.stringify({
+          userEmail: cleanUserEmail,
+          userName: params.userName,
+          couponCode: code,
+          source: params.source,
+          friendEmail: params.friendEmail,
+          milestoneHours: params.milestoneHours,
+        }),
+      });
+    } catch {}
+  };
+
+  // Automatic 10h Loyalty Release: whenever Admin loads bookings and a client has reached 10h/20h/30h without a coupon yet, auto-issue it!
+  useEffect(() => {
+    if (!isOpen || role !== "admin" || allBookings.length === 0) return;
+
+    const byClient: Record<string, { userId: string; email: string; name: string; bookings: Booking[] }> = {};
+    allBookings.forEach((b) => {
+      const key = (b.clientEmail || b.userId || "").toLowerCase().trim();
+      if (!key) return;
+      if (!byClient[key]) {
+        byClient[key] = { userId: b.userId || key, email: (b.clientEmail || "").toLowerCase().trim(), name: b.clientName || key, bookings: [] };
+      }
+      byClient[key].bookings.push(b);
+    });
+
+    Object.values(byClient).forEach((c) => {
+      const prog = computeLoyaltyProgress(c.bookings);
+      if (prog.earnedCycles <= 0 || !c.email) return;
+
+      const issuedFromRewards = allRewardCoupons.filter(
+        (rc) => rc.source === "loyalty_10h" && (rc.userId === c.userId || rc.userEmail.toLowerCase() === c.email)
+      ).length;
+      const issuedFromGlobal = couponsList.filter(
+        (gc) => gc.source === "loyalty_10h" && (gc.userId === c.userId || (gc.userEmail || "").toLowerCase() === c.email)
+      ).length;
+      const issuedCount = Math.max(issuedFromRewards, issuedFromGlobal);
+
+      if (prog.earnedCycles > issuedCount) {
+        const nextMilestone = (issuedCount + 1) * 10;
+        const guardKey = `${c.email}_${nextMilestone}`;
+        if (!autoIssuedMilestonesRef.current.has(guardKey)) {
+          autoIssuedMilestonesRef.current.add(guardKey);
+          handleAdminIssueRewardCoupon({
+            userId: c.userId,
+            userEmail: c.email,
+            userName: c.name,
+            source: "loyalty_10h",
+            milestoneHours: nextMilestone,
+            silent: true,
+          });
+        }
+      }
+    });
+  }, [isOpen, role, allBookings, allRewardCoupons, couponsList]);
+
+  const handleSaveBranding = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setBrandingSaveMsg("");
+    try {
+      await setDoc(doc(db, "site_settings", "branding"), cleanFirestoreData({
+        ...brandingSettings,
+        updatedAt: new Date().toISOString(),
+      }), { merge: true });
+      applyFaviconToDocument(brandingSettings.faviconUrl, brandingSettings.appleTouchIconUrl);
+      logActivityEvent("settings_updated", user?.email, "Logo e Favicon do site atualizados.");
+      setBrandingSaveMsg("✅ Logo e Favicon salvos e aplicados em todo o site!");
+      setTimeout(() => setBrandingSaveMsg(""), 4000);
+    } catch (err: any) {
+      alert("Erro ao salvar logo/favicon: " + err.message);
+    }
+  };
+
+  const handleDownloadSinglePhoto = async (url: string, index: number, caption?: string) => {
+    try {
+      const resp = await fetch(url);
+      const blob = await resp.blob();
+      const blobUrl = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      const safeName = (caption || `foto-${index + 1}`)
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, "-")
+        .replace(/^-|-$/g, "")
+        .slice(0, 40);
+      a.href = blobUrl;
+      a.download = `triangulo-estudio-${index + 1}-${safeName || "foto"}.webp`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 1500);
+    } catch {
+      window.open(url, "_blank", "noopener,noreferrer");
+    }
+  };
+
+  const handleDownloadAllPhotos = async () => {
+    setDownloadingAllPhotos(true);
+    try {
+      for (let i = 0; i < spacePhotos.length; i++) {
+        const p = spacePhotos[i];
+        await handleDownloadSinglePhoto(p.url, i, p.caption);
+        await new Promise((r) => setTimeout(r, 220));
+      }
+    } finally {
+      setDownloadingAllPhotos(false);
+    }
+  };
 
   // Load simulator settings
   useEffect(() => {
@@ -823,9 +1427,9 @@ export default function CustomerPanel({ isOpen, onClose, initialBookingToPay, on
         if (snap.exists()) {
           const data = snap.data();
           setSimulatorHourly(data.hourlyRate || 100);
-          setSimulatorHalfDay(data.halfDayRate || 400);
+          setSimulatorHalfDay(data.halfDayRate || 350);
           setSimulatorFullDay(data.fullDayRate || 700);
-          setInfinitePayHandle(data.infinitePayHandle || "triangulofotoclub");
+          setInfinitePayHandle(data.infinitePayHandle || "daluz_jef");
           setEquipments(data.equipments || []);
         }
       } catch (e) {
@@ -1393,27 +1997,218 @@ export default function CustomerPanel({ isOpen, onClose, initialBookingToPay, on
 
   const handleCancelBooking = async (bookingId: string, clientName: string) => {
     if (window.confirm(`CANCELAR LOCAÇÃO: Deseja alterar o status da reserva #${bookingId} (${clientName}) para CANCELADA?`)) {
+      const targetBooking =
+        allBookings.find((b) => b.id === bookingId) ||
+        myBookings.find((b) => b.id === bookingId);
       try {
-        await updateDoc(doc(db, "bookings", bookingId), cleanFirestoreData({ status: "Cancelada" }));
+        await updateDoc(
+          doc(db, "bookings", bookingId),
+          cleanFirestoreData({ status: "Cancelada", updatedAt: new Date().toISOString() })
+        );
+        if (role === "admin") {
+          await updateDoc(doc(db, "booked_slots", bookingId), { status: "Cancelada" }).catch(() => {});
+        }
+        // Notify backend (releases public booked_slots for non-admin owners and sends email alerts)
+        if (targetBooking) {
+          const idToken = await auth.currentUser?.getIdToken().catch(() => undefined);
+          fetch("/api/send-cancelled-booking-email", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
+            },
+            body: JSON.stringify({
+              bookingId: targetBooking.id,
+              clientName: targetBooking.clientName,
+              clientEmail: targetBooking.clientEmail,
+              clientPhone: targetBooking.clientPhone,
+              spaceName: targetBooking.spaceName,
+              date: targetBooking.date,
+              timeSlot: targetBooking.timeSlot,
+              totalPrice: targetBooking.totalPrice,
+              depositPaid: targetBooking.depositPaid,
+              cancelledBy: role === "admin" ? "Administrador / Painel" : "Cliente / Painel do Usuário",
+            }),
+          }).catch(() => {});
+        }
         logActivityEvent('booking_status_updated', profileName, `Locação #${bookingId} de ${clientName} foi cancelada`);
-        alert("✅ Locação cancelada com sucesso!");
+        showPanelToast(`Locação #${bookingId} cancelada e horário liberado na agenda.`, "success");
       } catch (err: any) {
         console.error("Error canceling booking:", err);
-        alert("Erro ao cancelar locação: " + err.message);
+        showPanelToast("Erro ao cancelar locação: " + err.message, "error");
       }
     }
   };
 
   const handleDeleteBooking = async (bookingId: string, clientName: string) => {
-    if (window.confirm(`⚠️ EXCLUIR LOCAÇÃO PERMANENTEMENTE\n\nTem certeza que deseja EXCLUIR a reserva #${bookingId} de "${clientName}"?\n\nEsta ação removerá definitivamente o registro do sistema.`)) {
+    if (window.confirm(`⚠️ EXCLUIR LOCAÇÃO PERMANENTEMENTE\n\nTem certeza que deseja EXCLUIR a reserva #${bookingId} de "${clientName}"?\n\nEsta ação removerá definitivamente o registro do sistema e liberará o horário na agenda.`)) {
       try {
         await deleteDoc(doc(db, "bookings", bookingId));
+        await deleteDoc(doc(db, "booked_slots", bookingId)).catch(() => {});
+        setSelectedBookingIds((prev) => prev.filter((id) => id !== bookingId));
         logActivityEvent('booking_status_updated', profileName, `Locação #${bookingId} de ${clientName} excluída permanentemente`);
-        alert("✅ Locação excluída com sucesso!");
+        showPanelToast(`Locação #${bookingId} excluída permanentemente.`, "info");
       } catch (err: any) {
         console.error("Error deleting booking:", err);
-        alert("Erro ao excluir locação: " + err.message);
+        showPanelToast("Erro ao excluir locação: " + err.message, "error");
       }
+    }
+  };
+
+  const normalizeDateToIsoInput = (dateStr?: string): string => {
+    if (!dateStr) return "";
+    const clean = dateStr.trim();
+    if (/^\d{4}-\d{2}-\d{2}$/.test(clean)) return clean;
+    if (/^\d{2}\/\d{2}\/\d{4}$/.test(clean)) {
+      const [dd, mm, yyyy] = clean.split("/");
+      return `${yyyy}-${mm}-${dd}`;
+    }
+    return clean;
+  };
+
+  const handleStartReschedule = (b: Booking) => {
+    if (reschedulingId === b.id) {
+      setReschedulingId(null);
+      return;
+    }
+    setReschedulingId(b.id);
+    setRescheduleDate(normalizeDateToIsoInput(b.date));
+    setRescheduleSlot(b.timeSlot || "09:00 às 13:00");
+  };
+
+  const evaluateReschedulePolicy = (originalDate?: string, originalSlot?: string, targetDate?: string) => {
+    const origTs = parseBookingScheduleTime(originalDate, originalSlot);
+    const nowTs = Date.now();
+    const hasValidOrig = origTs !== Number.MAX_SAFE_INTEGER;
+    const hoursUntilOriginal = hasValidOrig ? (origTs - nowTs) / (1000 * 60 * 60) : null;
+    const violates48h = hoursUntilOriginal !== null && hoursUntilOriginal < 48;
+
+    let daysFromOriginal: number | null = null;
+    let violates30d = false;
+    if (hasValidOrig && targetDate) {
+      const targetTs = parseBookingScheduleTime(targetDate, originalSlot);
+      if (targetTs !== Number.MAX_SAFE_INTEGER) {
+        daysFromOriginal = Math.ceil((targetTs - origTs) / (1000 * 60 * 60 * 24));
+        violates30d = daysFromOriginal > 30 || daysFromOriginal < 0;
+      }
+    }
+
+    return { hoursUntilOriginal, violates48h, daysFromOriginal, violates30d };
+  };
+
+  const handleSaveReschedule = async (b: Booking) => {
+    const cleanDate = rescheduleDate.trim();
+    const cleanSlot = rescheduleSlot.trim();
+    if (!cleanDate || !cleanSlot) {
+      showPanelToast("Informe a nova data e o novo horário para remarcar.", "error");
+      return;
+    }
+
+    const policy = evaluateReschedulePolicy(b.date, b.timeSlot, cleanDate);
+    if (policy.violates48h || policy.violates30d) {
+      const reasons: string[] = [];
+      if (policy.violates48h) {
+        reasons.push("• Antecedência inferior a 48 horas (pela regra contratual, o cliente perde o valor da reserva).");
+      }
+      if (policy.violates30d) {
+        reasons.push(
+          `• A nova data (${formatBookingDateBr(cleanDate)}) está fora da janela de até 30 dias da data original (${formatBookingDateBr(b.date)}).`
+        );
+      }
+      const proceed = window.confirm(
+        `⚠️ ATENÇÃO À REGRA DE REMARCAÇÃO:\n\n${reasons.join("\n")}\n\nComo administrador, deseja liberar esta remarcação em caráter de exceção mesmo assim?`
+      );
+      if (!proceed) return;
+    }
+
+    setRescheduleSaving(true);
+    try {
+      const nowIso = new Date().toISOString();
+      await updateDoc(
+        doc(db, "bookings", b.id),
+        cleanFirestoreData({
+          date: cleanDate,
+          timeSlot: cleanSlot,
+          updatedAt: nowIso,
+        })
+      );
+      const slotStatus = b.status === "Concluída" ? "Reservada" : b.status;
+      await setDoc(
+        doc(db, "booked_slots", b.id),
+        cleanFirestoreData({
+          date: cleanDate,
+          timeSlot: cleanSlot,
+          spaceId: b.spaceId || "prisma",
+          status: slotStatus,
+          bookingId: b.id,
+        }),
+        { merge: true }
+      ).catch(() => {});
+
+      logActivityEvent(
+        "booking_status_updated",
+        profileName,
+        `Locação #${b.id} (${b.clientName}) remarcada para ${cleanDate} (${cleanSlot})`
+      );
+      showPanelToast(`Locação #${b.id} remarcada para ${formatBookingDateBr(cleanDate)} (${cleanSlot}).`, "success");
+      setReschedulingId(null);
+    } catch (err: any) {
+      showPanelToast("Erro ao remarcar locação: " + err.message, "error");
+    } finally {
+      setRescheduleSaving(false);
+    }
+  };
+
+  const toggleSelectBooking = (bookingId: string) => {
+    setSelectedBookingIds((prev) =>
+      prev.includes(bookingId) ? prev.filter((id) => id !== bookingId) : [...prev, bookingId]
+    );
+  };
+
+  const handleBulkCancelBookings = async (ids: string[]) => {
+    if (!ids.length) return;
+    if (!window.confirm(`Deseja marcar ${ids.length} locação(ões) selecionada(s) como CANCELADA e liberar os horários na agenda?`)) {
+      return;
+    }
+    setBulkProcessing(true);
+    try {
+      const nowIso = new Date().toISOString();
+      await Promise.all(
+        ids.map(async (id) => {
+          await updateDoc(doc(db, "bookings", id), cleanFirestoreData({ status: "Cancelada", updatedAt: nowIso }));
+          await updateDoc(doc(db, "booked_slots", id), { status: "Cancelada" }).catch(() => {});
+        })
+      );
+      logActivityEvent("booking_status_updated", profileName, `${ids.length} locações canceladas em massa`);
+      setSelectedBookingIds([]);
+      showPanelToast(`${ids.length} locação(ões) cancelada(s) e liberada(s) na agenda.`, "success");
+    } catch (err: any) {
+      showPanelToast("Erro ao cancelar em massa: " + err.message, "error");
+    } finally {
+      setBulkProcessing(false);
+    }
+  };
+
+  const handleBulkDeleteBookings = async (ids: string[]) => {
+    if (!ids.length) return;
+    if (!window.confirm(`⚠️ EXCLUIR ${ids.length} LOCAÇÃO(ÕES) EM MASSA\n\nTem certeza que deseja excluir permanentemente ${ids.length} registro(s) selecionado(s)? Esta ação não pode ser desfeita.`)) {
+      return;
+    }
+    setBulkProcessing(true);
+    try {
+      await Promise.all(
+        ids.map(async (id) => {
+          await deleteDoc(doc(db, "bookings", id));
+          await deleteDoc(doc(db, "booked_slots", id)).catch(() => {});
+        })
+      );
+      logActivityEvent("booking_status_updated", profileName, `${ids.length} locações excluídas em massa`);
+      setSelectedBookingIds([]);
+      showPanelToast(`${ids.length} locação(ões) excluída(s) permanentemente.`, "info");
+    } catch (err: any) {
+      showPanelToast("Erro ao excluir em massa: " + err.message, "error");
+    } finally {
+      setBulkProcessing(false);
     }
   };
 
@@ -1538,63 +2333,10 @@ export default function CustomerPanel({ isOpen, onClose, initialBookingToPay, on
       return;
     }
 
-    const isMasterAdmin = (cleanEmail === "kakatdb@gmail.com" || cleanEmail === "contato@triangulofotoclub.com.br") && 
-      (cleanPassword === "System.jsg@2020" || cleanPassword === "System.jsg@2026");
-
-    const activateAdminDirectly = async (targetEmail: string) => {
-      const adminUid = targetEmail === "kakatdb@gmail.com" ? "admin_kakatdb" : "yAHsQFEN3pQ4gJvJORgJMJvAQqo1";
-      const adminUser = {
-        uid: adminUid,
-        email: targetEmail,
-        displayName: "Administrador Triângulo"
-      } as any;
-
-      try {
-        await setDoc(doc(db, "users", adminUid), cleanFirestoreData({
-          uid: adminUid,
-          email: targetEmail,
-          name: "Administrador Triângulo",
-          role: "admin",
-          createdAt: new Date().toLocaleDateString("pt-BR"),
-          authProvider: "master_credentials"
-        }), { merge: true });
-      } catch (syncErr) {
-        console.warn("Could not sync admin user to firestore:", syncErr);
-      }
-
-      localStorage.setItem("triangulo_admin_session", JSON.stringify({
-        uid: adminUid,
-        email: targetEmail,
-        name: "Administrador Triângulo",
-        role: "admin"
-      }));
-
-      setUser(adminUser);
-      setRole("admin");
-      setProfileName("Administrador Triângulo");
-      setActiveTab("admin-analytics");
-      setIsFullScreen(true);
-      logActivityEvent('user_login', targetEmail, `Login administrativo validado com sucesso`);
-      setAuthSuccess("Acesso de Administrador liberado com sucesso!");
-    };
-
-    // If master admin credentials were typed, activate directly to avoid any password desync
-    if (isMasterAdmin) {
-      try {
-        // Try Firebase Auth in background, but immediately grant access
-        await signInWithEmailAndPassword(auth, cleanEmail, cleanPassword);
-      } catch {
-        // Fallback directly to verified master admin
-      }
-      await activateAdminDirectly(cleanEmail);
-      setAuthLoading(false);
-      return;
-    }
-
-    // Rate Limiter to protect against Brute Force attacks (max 5 attempts per minute per email/IP)
+    // Rate Limiter to protect against Brute Force attacks (max 5 attempts per minute per email)
     if (!checkRateLimit(`login_${cleanEmail}`, 5, 60000)) {
       setAuthError("Muitas tentativas malsucedidas de login. Por segurança, aguarde 1 minuto antes de tentar novamente.");
-      logSecurityEvent('rate_limit_exceeded', 'high', `Bloqueio temporário de anti-brute force ativado para ${cleanEmail}`, cleanEmail);
+      logSecurityEvent('rate_limit_exceeded', cleanEmail, `Bloqueio temporário de anti-brute force ativado para ${cleanEmail}`, 'high');
       setAuthLoading(false);
       return;
     }
@@ -1603,7 +2345,7 @@ export default function CustomerPanel({ isOpen, onClose, initialBookingToPay, on
       const userCred = await signInWithEmailAndPassword(auth, cleanEmail, cleanPassword);
       logActivityEvent('user_login', cleanEmail, `Login efetuado com sucesso (UID: ${userCred.user.uid})`);
     } catch (error: any) {
-      logSecurityEvent('failed_login', 'medium', `Tentativa de login malsucedida (senha incorreta ou e-mail inexistente): ${cleanEmail}`, cleanEmail);
+      logSecurityEvent('failed_login', cleanEmail, `Tentativa de login malsucedida (senha incorreta ou e-mail inexistente): ${cleanEmail}`, 'medium');
       setAuthError("Credenciais inválidas. Verifique seu e-mail e senha, ou acesse com a opção 'Continuar com o Google'.");
     } finally {
       setAuthLoading(false);
@@ -1661,7 +2403,7 @@ export default function CustomerPanel({ isOpen, onClose, initialBookingToPay, on
       } else {
         setAuthError(error.message || "Erro ao fazer login com o Google.");
       }
-      logSecurityEvent('failed_google_login', 'medium', `Falha no login com Google: ${error.message}`);
+      logSecurityEvent('failed_google_login', 'anonymous', `Falha no login com Google: ${error.message}`, 'medium');
     } finally {
       setAuthLoading(false);
     }
@@ -1681,7 +2423,7 @@ export default function CustomerPanel({ isOpen, onClose, initialBookingToPay, on
 
     try {
       await sendPasswordResetEmail(auth, cleanEmail);
-      logSecurityEvent('password_reset_request', 'low', `Solicitação de redefinição de senha enviada para ${cleanEmail}`, cleanEmail);
+      logSecurityEvent('password_reset_request', cleanEmail, `Solicitação de redefinição de senha enviada para ${cleanEmail}`, 'low');
       setAuthSuccess(`Link de redefinição enviado com sucesso para ${cleanEmail}! Verifique sua caixa de entrada e spam para cadastrar sua nova senha.`);
       setAuthError("");
     } catch (err: any) {
@@ -1865,24 +2607,90 @@ export default function CustomerPanel({ isOpen, onClose, initialBookingToPay, on
                 )}
                 <button
                   onClick={onClose}
+                  aria-label="Fechar painel"
                   className="text-zinc-400 hover:text-white p-2 rounded hover:bg-white/5 transition-colors cursor-pointer"
                 >
-                  <X size={20} />
+                  <X size={20} strokeWidth={1.75} aria-hidden="true" />
                 </button>
               </div>
             </div>
+
+            {/* Non-blocking Toast Banner (Refine Admin Pattern) */}
+            <AnimatePresence>
+              {panelToast && (
+                <motion.div
+                  initial={{ opacity: 0, y: -8 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={{ opacity: 0, y: -8 }}
+                  transition={{ duration: 0.2 }}
+                  role="status"
+                  aria-live="polite"
+                  className={cn(
+                    "mx-4 mt-3 px-4 py-2.5 rounded-xl border text-xs font-medium flex items-center justify-between gap-3 shadow-lg shrink-0",
+                    panelToast.type === "success"
+                      ? "bg-emerald-950/90 border-emerald-500/40 text-emerald-200"
+                      : panelToast.type === "error"
+                      ? "bg-red-950/90 border-red-500/40 text-red-200"
+                      : "bg-stone-900/95 border-white/15 text-zinc-200"
+                  )}
+                >
+                  <div className="flex items-center gap-2 min-w-0">
+                    {panelToast.type === "success" ? (
+                      <CheckCircle2 size={15} strokeWidth={1.75} aria-hidden="true" className="text-emerald-400 shrink-0" />
+                    ) : panelToast.type === "error" ? (
+                      <AlertTriangle size={15} strokeWidth={1.75} aria-hidden="true" className="text-red-400 shrink-0" />
+                    ) : (
+                      <Bell size={15} strokeWidth={1.75} aria-hidden="true" className="text-sky-400 shrink-0" />
+                    )}
+                    <span className="truncate">{panelToast.message}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setPanelToast(null)}
+                    aria-label="Fechar aviso"
+                    className="text-zinc-400 hover:text-white p-0.5 cursor-pointer shrink-0"
+                  >
+                    <X size={14} strokeWidth={1.75} aria-hidden="true" />
+                  </button>
+                </motion.div>
+              )}
+            </AnimatePresence>
 
             {/* Main Content Area */}
             <div className="flex-1 overflow-y-auto flex flex-col">
               {!user ? (
                 /* AUTH FORM (LOGIN / REGISTER) */
                 <div className="max-w-md mx-auto my-auto w-full p-8 space-y-6 text-center">
-                  <div className="space-y-2">
-                    <h3 className="font-display text-2xl font-bold uppercase tracking-wide">
-                      {isRegistering ? "Criar Conta de Fotógrafo" : "Entrar no Estúdio"}
+                  <div className="space-y-3">
+                    <div className="grid grid-cols-2 gap-1.5 bg-stone-900 border border-white/10 p-1 rounded-lg">
+                      <button
+                        type="button"
+                        onClick={() => { setIsRegistering(false); setAuthError(""); setAuthSuccess(""); }}
+                        className={cn(
+                          "py-2 rounded-md text-xs font-semibold transition-all cursor-pointer",
+                          !isRegistering ? "bg-brand-red text-white shadow-sm" : "text-zinc-400 hover:text-white"
+                        )}
+                      >
+                        Entrar
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => { setIsRegistering(true); setAuthError(""); setAuthSuccess(""); }}
+                        className={cn(
+                          "py-2 rounded-md text-xs font-semibold transition-all cursor-pointer",
+                          isRegistering ? "bg-brand-red text-white shadow-sm" : "text-zinc-400 hover:text-white"
+                        )}
+                      >
+                        Criar Conta Grátis
+                      </button>
+                    </div>
+                    <h3 className="font-display text-2xl font-bold uppercase tracking-wide pt-1">
+                      {isRegistering ? "Criar Conta Gratuita" : "Entrar no Estúdio"}
                     </h3>
-                    <p className="text-zinc-400 text-xs font-sans">
-                      Acesse o histórico das suas locações, contratos e simulador.
+                    <p className="text-zinc-400 text-xs font-sans leading-relaxed">
+                      {isRegistering
+                        ? "Cadastre-se mesmo sem reservar agora: baixe fotos e vídeos do estúdio para enviar aos seus clientes, consulte as regras de uso e agende quando quiser."
+                        : "Acesse suas locações, contratos, regras de uso e materiais do estúdio."}
                     </p>
                   </div>
 
@@ -1985,19 +2793,7 @@ export default function CustomerPanel({ isOpen, onClose, initialBookingToPay, on
                     </div>
 
                     {!isRegistering && (
-                      <div className="flex items-center justify-between text-[11px] pt-1 pb-1">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setEmail("kakatdb@gmail.com");
-                            setPassword("System.jsg@2020");
-                          }}
-                          className="text-[10px] font-mono text-zinc-400 hover:text-white bg-stone-900 border border-white/10 hover:border-brand-red/50 px-2.5 py-1 rounded transition-colors cursor-pointer flex items-center gap-1.5"
-                          title="Preencher login e senha de Administrador"
-                        >
-                          <Shield size={12} className="text-brand-red" />
-                          <span>Preencher Admin (kakatdb@gmail.com)</span>
-                        </button>
+                      <div className="flex items-center justify-end text-[11px] pt-1 pb-1">
                         <button
                           type="button"
                           onClick={handleResetPassword}
@@ -2067,242 +2863,972 @@ export default function CustomerPanel({ isOpen, onClose, initialBookingToPay, on
                 </div>
               ) : (
                 /* AUTHENTICATED PANEL */
-                <div className="flex-1 flex flex-col h-full overflow-hidden">
+                <div className="flex-1 flex flex-col lg:flex-row h-full overflow-hidden">
                   
-                  {/* TABS NAVIGATION BAR */}
-                  <div className="flex bg-stone-900 border-b border-white/10 text-[11px] font-mono uppercase tracking-wider overflow-x-auto shrink-0 scrollbar-none">
-                    {role === "client" ? (
-                      <>
-                        <button
-                          onClick={() => setActiveTab("bookings")}
-                          className={cn(
-                            "px-5 py-3.5 border-b-2 font-bold transition-all cursor-pointer whitespace-nowrap",
-                            activeTab === "bookings" ? "border-brand-red text-white bg-white/[0.02]" : "border-transparent text-zinc-400 hover:text-white"
-                          )}
-                        >
-                          Minhas Locações
-                        </button>
-                        <button
-                          onClick={() => setActiveTab("write-testimonial")}
-                          className={cn(
-                            "px-5 py-3.5 border-b-2 font-bold transition-all cursor-pointer whitespace-nowrap flex items-center gap-1.5",
-                            activeTab === "write-testimonial" ? "border-brand-red text-white bg-white/[0.02]" : "border-transparent text-zinc-400 hover:text-white"
-                          )}
-                        >
-                          <Star size={13} className="text-amber-400" /> Escrever Depoimento
-                        </button>
-                        <button
-                          onClick={() => setActiveTab("profile")}
-                          className={cn(
-                            "px-5 py-3.5 border-b-2 font-bold transition-all cursor-pointer whitespace-nowrap",
-                            activeTab === "profile" ? "border-brand-red text-white bg-white/[0.02]" : "border-transparent text-zinc-400 hover:text-white"
-                          )}
-                        >
-                          Meu Perfil
-                        </button>
-                        <button
-                          onClick={() => setActiveTab("chat")}
-                          className={cn(
-                            "px-5 py-3.5 border-b-2 font-bold transition-all cursor-pointer whitespace-nowrap",
-                            activeTab === "chat" ? "border-brand-red text-white bg-white/[0.02]" : "border-transparent text-zinc-400 hover:text-white"
-                          )}
-                        >
-                          Chat Suporte
-                        </button>
-                      </>
-                    ) : (
-                      <>
-                        <button
-                          onClick={() => {
-                            setActiveTab("admin-bookings");
-                            setBookingsSubTab("bookings");
-                          }}
-                          className={cn(
-                            "px-4 py-3.5 border-b-2 font-bold transition-all cursor-pointer whitespace-nowrap flex items-center gap-1.5",
-                            (activeTab === "admin-bookings" || activeTab === "admin-analytics")
-                              ? "border-brand-red text-white bg-white/[0.02]"
-                              : "border-transparent text-zinc-400 hover:text-white"
-                          )}
-                        >
-                          <Calendar size={13} className="text-emerald-400" />
-                          <BarChart2 size={13} className="text-brand-red -ml-0.5" />
-                          <span>Locações, Agenda & Métricas</span>
-                        </button>
-                        <button
-                          onClick={() => setActiveTab("admin-seo-marketing")}
-                          className={cn(
-                            "px-4 py-3.5 border-b-2 font-bold transition-all cursor-pointer whitespace-nowrap flex items-center gap-1.5",
-                            (activeTab === "admin-seo-marketing" || activeTab === "admin-seo" || activeTab === "admin-marketing")
-                              ? "border-amber-400 text-white bg-white/[0.02]"
-                              : "border-transparent text-zinc-400 hover:text-white"
-                          )}
-                        >
-                          <Search size={13} className="text-amber-400" />
-                          <Globe size={13} className="text-cyan-400 -ml-0.5" />
-                          <span>SEO, Google & Meta Ads</span>
-                        </button>
-                        <button
-                          onClick={() => setActiveTab("admin-users")}
-                          className={cn(
-                            "px-4 py-3.5 border-b-2 font-bold transition-all cursor-pointer whitespace-nowrap flex items-center gap-1.5",
-                            activeTab === "admin-users" ? "border-brand-red text-white bg-white/[0.02]" : "border-transparent text-zinc-400 hover:text-white"
-                          )}
-                        >
-                          <Users size={13} className="text-emerald-400" /> Usuários & Fotógrafos
-                        </button>
-                        <button
-                          onClick={() => setActiveTab("admin-hero")}
-                          className={cn(
-                            "px-4 py-3.5 border-b-2 font-bold transition-all cursor-pointer whitespace-nowrap flex items-center gap-1.5",
-                            activeTab === "admin-hero" ? "border-brand-red text-white bg-white/[0.02]" : "border-transparent text-zinc-400 hover:text-white"
-                          )}
-                        >
-                          <Video size={13} className="text-amber-400" /> Banner & Vídeos
-                        </button>
-                        <button
-                          onClick={() => setActiveTab("admin-spaces")}
-                          className={cn(
-                            "px-4 py-3.5 border-b-2 font-bold transition-all cursor-pointer whitespace-nowrap",
-                            activeTab === "admin-spaces" ? "border-brand-red text-white bg-white/[0.02]" : "border-transparent text-zinc-400 hover:text-white"
-                          )}
-                        >
-                          Nosso Espaço
-                        </button>
-                        <button
-                          onClick={() => setActiveTab("admin-plans")}
-                          className={cn(
-                            "px-4 py-3.5 border-b-2 font-bold transition-all cursor-pointer whitespace-nowrap",
-                            activeTab === "admin-plans" ? "border-brand-red text-white bg-white/[0.02]" : "border-transparent text-zinc-400 hover:text-white"
-                          )}
-                        >
-                          Planos Coworking
-                        </button>
-                        <button
-                          onClick={() => setActiveTab("admin-simulator")}
-                          className={cn(
-                            "px-4 py-3.5 border-b-2 font-bold transition-all cursor-pointer whitespace-nowrap flex items-center gap-1.5",
-                            activeTab === "admin-simulator" ? "border-brand-red text-white bg-white/[0.02]" : "border-transparent text-zinc-400 hover:text-white"
-                          )}
-                        >
-                          <Camera size={13} className="text-amber-400" /> Ativos & Simulador
-                        </button>
-                        <button
-                          onClick={() => setActiveTab("admin-testimonials")}
-                          className={cn(
-                            "px-4 py-3.5 border-b-2 font-bold transition-all cursor-pointer whitespace-nowrap",
-                            activeTab === "admin-testimonials" ? "border-brand-red text-white bg-white/[0.02]" : "border-transparent text-zinc-400 hover:text-white"
-                          )}
-                        >
-                          Depoimentos
-                        </button>
-                        <button
-                          onClick={() => setActiveTab("admin-chat")}
-                          className={cn(
-                            "px-4 py-3.5 border-b-2 font-bold transition-all cursor-pointer whitespace-nowrap",
-                            activeTab === "admin-chat" ? "border-brand-red text-white bg-white/[0.02]" : "border-transparent text-zinc-400 hover:text-white"
-                          )}
-                        >
-                          Mensagens
-                        </button>
-                        <button
-                          onClick={() => setActiveTab("admin-logs")}
-                          className={cn(
-                            "px-4 py-3.5 border-b-2 font-bold transition-all cursor-pointer whitespace-nowrap flex items-center gap-1.5",
-                            activeTab === "admin-logs" ? "border-brand-red text-white bg-white/[0.02]" : "border-transparent text-zinc-400 hover:text-white"
-                          )}
-                        >
-                          <ShieldAlert size={13} className="text-red-400" /> Logs & Vitals
-                        </button>
-                      </>
-                    )}
-                  </div>
+                  {/* UNIFIED CLEAN SIDEBAR NAVIGATION (Client & Admin) */}
+                  {role === "client" ? (
+                    <aside
+                      aria-label="Menu do Cliente"
+                      className="lg:w-60 shrink-0 bg-stone-950/95 border-b lg:border-b-0 lg:border-r border-white/10 lg:overflow-y-auto"
+                    >
+                      {(() => {
+                        const clientNavItems = [
+                          { id: "bookings", label: "Minhas Locações", icon: Calendar, badge: myBookings.length },
+                          { id: "client-rewards", label: "Indique & Fidelidade", icon: Award, badge: myRewardCoupons.filter((c) => c.active && !c.used).length },
+                          { id: "client-media", label: "Fotos & Vídeos", icon: ImageIcon, badge: spacePhotos.length },
+                          { id: "client-rules", label: "Regras de Uso", icon: Shield },
+                          { id: "chat", label: "Chat Suporte", icon: MessageSquare },
+                          { id: "write-testimonial", label: "Avaliar Estúdio", icon: Star },
+                          { id: "profile", label: "Meu Perfil", icon: User },
+                        ];
+
+                        return (
+                          <>
+                            {/* Desktop Client Sidebar */}
+                            <nav className="hidden lg:flex flex-col gap-5 p-4 h-full">
+                              <div className="space-y-1">
+                                <p className="px-3 text-[10px] font-mono uppercase tracking-[0.18em] text-zinc-500 font-semibold mb-1.5">
+                                  Minha Conta
+                                </p>
+                                {clientNavItems.map((item) => {
+                                  const Icon = item.icon;
+                                  const active = activeTab === item.id;
+                                  return (
+                                    <button
+                                      key={item.id}
+                                      type="button"
+                                      onClick={() => setActiveTab(item.id)}
+                                      className={cn(
+                                        "w-full flex items-center justify-between gap-2.5 px-3 py-2.5 rounded-lg text-xs font-medium transition-all cursor-pointer text-left",
+                                        active
+                                          ? "bg-brand-red/15 text-white border border-brand-red/30 shadow-sm"
+                                          : "text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.04] border border-transparent"
+                                      )}
+                                    >
+                                      <span className="flex items-center gap-2.5 truncate">
+                                        <Icon size={15} className={active ? "text-brand-red shrink-0" : "text-zinc-500 shrink-0"} />
+                                        <span className="truncate">{item.label}</span>
+                                      </span>
+                                      {typeof item.badge === "number" && (
+                                        <span
+                                          className={cn(
+                                            "text-[10px] font-mono px-1.5 py-0.5 rounded-full shrink-0",
+                                            active ? "bg-brand-red/30 text-white" : "bg-white/5 text-zinc-400"
+                                          )}
+                                        >
+                                          {item.badge}
+                                        </span>
+                                      )}
+                                    </button>
+                                  );
+                                })}
+                              </div>
+
+                              <div className="mt-auto pt-4 border-t border-white/10">
+                                <a
+                                  href="#reservar"
+                                  onClick={onClose}
+                                  className="w-full flex items-center justify-center gap-2 bg-brand-red hover:bg-red-600 text-white text-xs font-semibold py-2.5 px-3 rounded-lg transition-colors shadow-sm"
+                                >
+                                  <Plus size={14} />
+                                  <span>Nova Reserva</span>
+                                </a>
+                              </div>
+                            </nav>
+
+                            {/* Mobile Client Pills */}
+                            <nav className="flex lg:hidden items-center gap-1.5 p-2.5 overflow-x-auto scrollbar-none">
+                              {clientNavItems.map((item) => {
+                                const Icon = item.icon;
+                                const active = activeTab === item.id;
+                                return (
+                                  <button
+                                    key={item.id}
+                                    type="button"
+                                    onClick={() => setActiveTab(item.id)}
+                                    className={cn(
+                                      "flex items-center gap-1.5 px-3 py-2 rounded-lg text-[11px] font-medium whitespace-nowrap shrink-0 transition-all cursor-pointer",
+                                      active
+                                        ? "bg-brand-red text-white shadow-sm"
+                                        : "bg-stone-900 text-zinc-400 hover:text-white border border-white/5"
+                                    )}
+                                  >
+                                    <Icon size={13} />
+                                    <span>{item.label}</span>
+                                    {typeof item.badge === "number" && (
+                                      <span className="text-[10px] font-mono opacity-80">({item.badge})</span>
+                                    )}
+                                  </button>
+                                );
+                              })}
+                            </nav>
+                          </>
+                        );
+                      })()}
+                    </aside>
+                  ) : (
+                    /* CLEAN, GROUPED ADMIN SIDEBAR (Desktop) / COMPACT PILLS (Mobile) */
+                    <aside
+                      aria-label="Menu Administrativo"
+                      className="lg:w-64 shrink-0 bg-stone-950/95 border-b lg:border-b-0 lg:border-r border-white/10 lg:overflow-y-auto"
+                    >
+                      {(() => {
+                        const adminNavGroups = [
+                          {
+                            label: "Operação",
+                            items: [
+                              { id: "admin-bookings", label: "Gerenciamento de Locações", icon: Calendar, badge: allBookings.length },
+                              { id: "admin-analytics", label: "Métricas & Relatórios", icon: BarChart2 },
+                              { id: "admin-coupons", label: "Cupons & Promoções", icon: Sparkles, badge: couponsList.filter((c) => c.active).length },
+                              { id: "admin-users", label: "Clientes & Fotógrafos", icon: Users, badge: adminMessagesUsers.length },
+                              { id: "admin-chat", label: "Mensagens", icon: MessageSquare },
+                            ],
+                          },
+                          {
+                            label: "Conteúdo do Site",
+                            items: [
+                              { id: "admin-branding", label: "Logo & Favicon", icon: ImageIcon },
+                              { id: "admin-spaces", label: "Nosso Espaço", icon: Layers },
+                              { id: "admin-hero", label: "Banner & Vídeos", icon: Video },
+                              { id: "admin-plans", label: "Planos Coworking", icon: CreditCard },
+                              { id: "admin-simulator", label: "Simulador & Ativos", icon: Sliders },
+                              { id: "admin-testimonials", label: "Depoimentos", icon: Star },
+                            ],
+                          },
+                          {
+                            label: "Crescimento & Sistema",
+                            items: [
+                              { id: "admin-seo-marketing", label: "SEO & Marketing", icon: Search },
+                              { id: "admin-logs", label: "Segurança & Backups", icon: ShieldAlert },
+                            ],
+                          },
+                        ];
+
+                        const isItemActive = (id: string) => {
+                          if (id === "admin-seo-marketing") {
+                            return activeTab === "admin-seo-marketing" || activeTab === "admin-seo" || activeTab === "admin-marketing";
+                          }
+                          return activeTab === id;
+                        };
+
+                        return (
+                          <>
+                            {/* Desktop Vertical Sidebar */}
+                            <nav className="hidden lg:flex flex-col gap-5 p-4">
+                              {adminNavGroups.map((group) => (
+                                <div key={group.label} className="space-y-1">
+                                  <p className="px-3 text-[10px] font-mono uppercase tracking-[0.18em] text-zinc-500 font-semibold mb-1.5">
+                                    {group.label}
+                                  </p>
+                                  {group.items.map((item) => {
+                                    const Icon = item.icon;
+                                    const active = isItemActive(item.id);
+                                    return (
+                                      <button
+                                        key={item.id}
+                                        type="button"
+                                        onClick={() => {
+                                          setActiveTab(item.id);
+                                          if (item.id === "admin-bookings") setBookingsSubTab("bookings");
+                                          if (item.id === "admin-analytics") setBookingsSubTab("analytics");
+                                        }}
+                                        className={cn(
+                                          "w-full flex items-center justify-between gap-2.5 px-3 py-2.5 rounded-lg text-xs font-medium transition-all cursor-pointer text-left",
+                                          active
+                                            ? "bg-brand-red/15 text-white border border-brand-red/30 shadow-sm"
+                                            : "text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.04] border border-transparent"
+                                        )}
+                                      >
+                                        <span className="flex items-center gap-2.5 truncate">
+                                          <Icon size={15} className={active ? "text-brand-red shrink-0" : "text-zinc-500 shrink-0"} />
+                                          <span className="truncate">{item.label}</span>
+                                        </span>
+                                        {typeof item.badge === "number" && (
+                                          <span
+                                            className={cn(
+                                              "text-[10px] font-mono px-1.5 py-0.5 rounded-full shrink-0",
+                                              active ? "bg-brand-red/30 text-white" : "bg-white/5 text-zinc-400"
+                                            )}
+                                          >
+                                            {item.badge}
+                                          </span>
+                                        )}
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                              ))}
+                            </nav>
+
+                            {/* Mobile / Tablet Compact Horizontal Bar */}
+                            <nav className="flex lg:hidden items-center gap-1.5 p-2.5 overflow-x-auto scrollbar-none">
+                              {adminNavGroups.flatMap((g) => g.items).map((item) => {
+                                const Icon = item.icon;
+                                const active = isItemActive(item.id);
+                                return (
+                                  <button
+                                    key={item.id}
+                                    type="button"
+                                    onClick={() => {
+                                      setActiveTab(item.id);
+                                      if (item.id === "admin-bookings") setBookingsSubTab("bookings");
+                                      if (item.id === "admin-analytics") setBookingsSubTab("analytics");
+                                    }}
+                                    className={cn(
+                                      "flex items-center gap-1.5 px-3 py-2 rounded-lg text-[11px] font-medium whitespace-nowrap shrink-0 transition-all cursor-pointer",
+                                      active
+                                        ? "bg-brand-red text-white shadow-sm"
+                                        : "bg-stone-900 text-zinc-400 hover:text-white border border-white/5"
+                                    )}
+                                  >
+                                    <Icon size={13} />
+                                    <span>{item.label}</span>
+                                    {typeof item.badge === "number" && (
+                                      <span className="text-[10px] font-mono opacity-80">({item.badge})</span>
+                                    )}
+                                  </button>
+                                );
+                              })}
+                            </nav>
+                          </>
+                        );
+                      })()}
+                    </aside>
+                  )}
 
                   {/* TAB CONTENTS */}
                   <div className="flex-1 p-6 overflow-y-auto space-y-6">
                     
                     {/* CLIENT: MY BOOKINGS & SIGNED CONTRACT */}
                     {activeTab === "bookings" && (
-                      <div className="space-y-4">
-                        <div className="flex items-center justify-between mb-2">
-                          <h5 className="font-display font-bold text-xs uppercase tracking-widest text-[#d93838]">Histórico das Suas Locações</h5>
-                          <span className="font-mono text-[10px] text-zinc-500 uppercase">{myBookings.length} reservas registradas</span>
+                      <div className="space-y-5">
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-white/10 pb-4">
+                          <div>
+                            <h5 className="font-display font-bold text-base text-white flex items-center gap-2">
+                              <Calendar size={18} className="text-brand-red" />
+                              Minhas Locações
+                            </h5>
+                            <p className="text-xs text-zinc-400 mt-0.5">
+                              Exibindo da última reserva feita até a mais antiga ({myBookings.length} registradas)
+                            </p>
+                          </div>
+                          <a
+                            href="#reservar"
+                            onClick={onClose}
+                            className="inline-flex items-center gap-1.5 bg-brand-red hover:bg-red-600 text-white text-xs font-semibold px-3.5 py-2 rounded-lg transition-colors self-start sm:self-auto"
+                          >
+                            <Plus size={14} />
+                            <span>Nova Reserva</span>
+                          </a>
                         </div>
 
                         {myBookings.length === 0 ? (
-                          <div className="text-center py-12 bg-stone-900 border border-white/5 rounded p-6 space-y-3">
+                          <div className="text-center py-12 bg-stone-900/70 border border-white/5 rounded-xl p-6 space-y-3">
                             <Calendar size={28} className="mx-auto text-zinc-600" />
                             <p className="text-zinc-400 text-xs">Você ainda não realizou agendamentos.</p>
-                            <a href="#reservar" onClick={onClose} className="inline-block bg-brand-red text-white font-mono text-[10px] uppercase px-4 py-2 rounded font-bold">
+                            <a href="#reservar" onClick={onClose} className="inline-block bg-brand-red hover:bg-red-600 text-white font-mono text-[11px] uppercase px-4 py-2.5 rounded-lg font-bold transition-colors">
                               Simular Reserva Agora
                             </a>
                           </div>
                         ) : (
                           <div className="space-y-3">
-                            {myBookings.map((b) => (
-                              <div key={b.id} className="bg-stone-900 border border-white/10 p-5 rounded space-y-4">
-                                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-white/5 pb-3">
-                                  <div>
-                                    <span className="font-mono text-[9px] bg-white/5 text-zinc-400 px-2 py-0.5 rounded font-bold uppercase">
-                                      Reserva #{b.id}
-                                    </span>
-                                    <h6 className="font-sans font-bold text-sm text-white mt-1">{b.spaceName}</h6>
-                                    <p className="text-zinc-400 text-xs font-mono">{b.date} • {b.timeSlot} ({b.durationHours}h)</p>
+                            {myBookings.map((b) => {
+                              const dayBadge = getBookingDayBadge(b.date);
+                              return (
+                                <div key={b.id} className="bg-stone-900/90 border border-white/10 hover:border-white/20 p-4 sm:p-5 rounded-xl space-y-4 transition-colors">
+                                  <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3 border-b border-white/5 pb-3.5">
+                                    <div className="flex items-start gap-3.5 min-w-0">
+                                      <div className="bg-stone-950 border border-white/10 rounded-lg px-3 py-2 text-center shrink-0 min-w-[96px]">
+                                        <span className="text-[10px] font-mono uppercase text-zinc-500 block">Data</span>
+                                        <span className="text-xs font-mono font-bold text-white block mt-0.5">
+                                          {formatBookingDateBr(b.date)}
+                                        </span>
+                                        <span className="text-[10px] font-mono text-brand-red block mt-0.5">
+                                          {b.timeSlot || "-"}
+                                        </span>
+                                      </div>
+
+                                      <div className="min-w-0">
+                                        <div className="flex items-center gap-2 flex-wrap">
+                                          <span className="font-mono text-[10px] bg-white/5 text-zinc-300 px-2 py-0.5 rounded font-semibold">
+                                            #{b.id}
+                                          </span>
+                                          {dayBadge && (
+                                            <span className={cn("font-mono text-[9px] px-2 py-0.5 rounded border font-bold uppercase", dayBadge.className)}>
+                                              {dayBadge.label}
+                                            </span>
+                                          )}
+                                          <span className={cn(
+                                            "font-mono text-[10px] uppercase px-2 py-0.5 rounded font-bold",
+                                            b.status === "Reservada"
+                                              ? "bg-emerald-500/15 text-emerald-300"
+                                              : b.status === "Cancelada"
+                                              ? "bg-red-500/15 text-red-300"
+                                              : "bg-amber-500/15 text-amber-300"
+                                          )}>
+                                            {b.status}
+                                          </span>
+                                        </div>
+                                        <h6 className="font-semibold text-sm text-white mt-1.5">{b.spaceName}</h6>
+                                        <p className="text-zinc-400 text-xs font-mono mt-0.5">
+                                          Duração: {b.durationHours}h • Sinal: {b.depositPaid ? "✅ Pago" : "⏳ Pendente"}
+                                        </p>
+                                      </div>
+                                    </div>
+
+                                    <div className="text-left sm:text-right shrink-0">
+                                      <span className="text-[10px] font-mono text-zinc-500 uppercase block">Total</span>
+                                      <p className="text-white font-mono font-bold text-lg">
+                                        R$ {(b.totalPrice || 0).toFixed(2).replace(".", ",")}
+                                      </p>
+                                    </div>
                                   </div>
-                                  <div className="text-right">
-                                    <span className={cn(
-                                      "inline-block font-mono text-[9px] uppercase px-2.5 py-1 rounded font-bold",
-                                      b.status === "Reservada" ? "bg-emerald-950 text-emerald-400 border border-emerald-500/20" : "bg-amber-950 text-amber-400 border border-amber-500/20"
-                                    )}>
-                                      {b.status}
-                                    </span>
-                                    <p className="text-brand-red font-bold text-base mt-1">R$ {b.totalPrice?.toFixed(2)}</p>
-                                  </div>
-                                </div>
 
-                                <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-                                  <span className="text-zinc-400 text-xs font-mono">
-                                    Sinal de Reserva: {b.depositPaid ? "✅ PAGO" : "🔴 PENDENTE"}
-                                  </span>
+                                  <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <div className="flex flex-wrap items-center gap-2">
+                                      <button
+                                        type="button"
+                                        onClick={() => { setContractBooking(b); setIsContractOpen(true); }}
+                                        className="bg-stone-800 hover:bg-stone-700 text-zinc-200 border border-white/10 text-[11px] font-medium px-3 py-2 rounded-lg flex items-center gap-1.5 transition-colors cursor-pointer"
+                                        title="Baixar ou visualizar contrato e dados da reserva em PDF"
+                                      >
+                                        <FileText size={13} className="text-emerald-400" />
+                                        <span>Contrato PDF</span>
+                                      </button>
 
-                                  <div className="flex flex-wrap items-center gap-2 mt-2 sm:mt-0">
-                                    <button
-                                      onClick={() => { setContractBooking(b); setIsContractOpen(true); }}
-                                      className="bg-stone-800 hover:bg-stone-700 text-emerald-400 border border-emerald-500/30 font-mono text-[10px] uppercase tracking-wider px-3 py-2 rounded flex items-center gap-1.5 transition-all cursor-pointer font-bold"
-                                      title="Baixar ou visualizar contrato e dados da reserva em PDF"
-                                    >
-                                      <FileText size={13} className="text-emerald-400" /> Baixar Dados / Contrato (PDF)
-                                    </button>
+                                      <a
+                                        href={buildGoogleCalendarUrl(b)}
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        className="bg-sky-500/15 hover:bg-sky-500/25 text-sky-300 border border-sky-500/30 text-[11px] font-medium px-3 py-2 rounded-lg flex items-center gap-1.5 transition-colors"
+                                        title="Salvar no Google Agenda"
+                                      >
+                                        <Calendar size={13} />
+                                        <span>Google Agenda</span>
+                                      </a>
 
-                                    <a
-                                      href={`https://wa.me/5511961959349?text=${encodeURIComponent(`Olá! Fiz a reserva #${b.id} no ${b.spaceName} para o dia ${b.date} (${b.timeSlot}). Gostaria de confirmar meu agendamento.`)}`}
-                                      target="_blank"
-                                      rel="noopener noreferrer"
-                                      className="bg-emerald-600 hover:bg-emerald-700 text-white font-mono text-[10px] uppercase tracking-wider px-3 py-2 rounded flex items-center gap-1.5 transition-all cursor-pointer font-bold"
-                                    >
-                                      <MessageSquare size={13} /> Falar no WhatsApp
-                                    </a>
+                                      <a
+                                        href={`https://wa.me/5511961959349?text=${encodeURIComponent(`Olá! Fiz a reserva #${b.id} no ${b.spaceName} para o dia ${formatBookingDateBr(b.date)} (${b.timeSlot}). Gostaria de confirmar meu agendamento.`)}`}
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        className="bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-semibold px-3 py-2 rounded-lg flex items-center gap-1.5 transition-colors cursor-pointer"
+                                      >
+                                        <MessageSquare size={13} />
+                                        <span>WhatsApp</span>
+                                      </a>
 
-                                    {!b.depositPaid ? (
+                                      {b.status !== "Cancelada" && b.status !== "Concluída" && !b.depositPaid && (
+                                        <button
+                                          type="button"
+                                          onClick={() => handleCancelBooking(b.id, b.clientName)}
+                                          className="bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/30 text-[11px] font-medium px-3 py-2 rounded-lg flex items-center gap-1.5 transition-colors cursor-pointer"
+                                        >
+                                          <AlertTriangle size={13} />
+                                          <span>Cancelar</span>
+                                        </button>
+                                      )}
+                                    </div>
+
+                                    {!b.depositPaid && b.status !== "Cancelada" ? (
                                       <a
                                         href="https://checkout.infinitepay.io/daluz_jef/mHOzh5edeU"
                                         target="_blank"
                                         rel="noopener noreferrer"
-                                        className="bg-brand-red hover:bg-red-700 text-white font-mono text-[10px] uppercase tracking-wider px-3.5 py-2 rounded font-bold transition-all cursor-pointer flex items-center gap-1.5 shadow"
+                                        className="bg-brand-red hover:bg-red-600 text-white text-[11px] font-semibold px-3.5 py-2 rounded-lg transition-colors cursor-pointer flex items-center gap-1.5 shadow-sm"
                                       >
-                                        <CreditCard size={13} /> Pagar Sinal R$100 (InfinitePay)
+                                        <CreditCard size={13} />
+                                        <span>Pagar Sinal R$ 100</span>
                                       </a>
-                                    ) : (
-                                      <span className="bg-emerald-950 text-emerald-400 border border-emerald-500/30 font-mono text-[10px] uppercase px-3 py-2 rounded font-bold flex items-center gap-1">
-                                        <CheckCircle2 size={13} /> Sinal R$100 Pago
+                                    ) : b.depositPaid ? (
+                                      <span className="bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 text-[11px] font-semibold px-3 py-2 rounded-lg flex items-center gap-1.5">
+                                        <CheckCircle2 size={13} />
+                                        <span>Sinal Pago</span>
                                       </span>
-                                    )}
+                                    ) : null}
                                   </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {/* CLIENT: INDIQUE E GANHE + FIDELIDADE 10H */}
+                    {activeTab === "client-rewards" && (() => {
+                      const loyalty = computeLoyaltyProgress(myBookings);
+                      const myEmailLower = (user?.email || "").toLowerCase().trim();
+                      const fallbackCoupons: RewardCouponRecord[] = couponsList
+                        .filter(
+                          (gc) =>
+                            (gc.source === "referral" || gc.source === "loyalty_10h") &&
+                            (gc.userId === user?.uid || (gc.userEmail || "").toLowerCase() === myEmailLower)
+                        )
+                        .map((gc) => ({
+                          id: gc.code,
+                          code: gc.code,
+                          userId: gc.userId || user?.uid || "",
+                          userEmail: gc.userEmail || myEmailLower,
+                          userName: profileName || "",
+                          source: gc.source === "referral" ? "referral" : "loyalty_10h",
+                          value: gc.value,
+                          label: gc.label,
+                          active: gc.active,
+                          createdAt: "",
+                        }));
+                      const mergedRewardCoupons = [
+                        ...myRewardCoupons,
+                        ...fallbackCoupons.filter((fc) => !myRewardCoupons.some((rc) => rc.code === fc.code)),
+                      ];
+                      return (
+                        <div className="space-y-6 max-w-4xl">
+                          <div className="border-b border-white/10 pb-4">
+                            <h5 className="font-display font-bold text-base text-white flex items-center gap-2">
+                              <Award size={18} className="text-brand-red" />
+                              Promoções: Fidelidade 10h & Indique e Ganhe
+                            </h5>
+                            <p className="text-xs text-zinc-400 mt-0.5">
+                              Acompanhe suas horas acumuladas para ganhar 1h grátis a cada 10h e indique amigos para ganhar +1h grátis!
+                            </p>
+                          </div>
+
+                          {/* PROMOÇÃO 2: BARRA DE PROGRESSO 1H FREE A CADA 10H */}
+                          <div className="bg-stone-900 border border-white/10 rounded-xl p-5 space-y-4">
+                            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                              <div>
+                                <span className="text-[10px] font-mono uppercase tracking-widest text-amber-400 font-bold block">
+                                  Programa de Fidelidade
+                                </span>
+                                <h6 className="font-display font-bold text-base text-white">
+                                  1 Hora Grátis a cada 10 Horas de Locação
+                                </h6>
+                              </div>
+                              <div className="text-left sm:text-right">
+                                <span className="font-mono text-xl font-black text-white">
+                                  {loyalty.currentCycleHours}h <span className="text-zinc-500 text-xs font-normal">/ 10h</span>
+                                </span>
+                                <span className="block text-[10px] font-mono text-zinc-400">
+                                  Total acumulado: {loyalty.totalHours}h ({loyalty.earnedCycles} {loyalty.earnedCycles === 1 ? "prêmio atingido" : "prêmios atingidos"})
+                                </span>
+                              </div>
+                            </div>
+
+                            {/* Visual Progress Bar */}
+                            <div className="space-y-1.5">
+                              <div className="w-full h-3.5 bg-stone-950 rounded-full overflow-hidden border border-white/10 p-0.5">
+                                <div
+                                  className="h-full rounded-full bg-gradient-to-r from-brand-red via-amber-500 to-emerald-400 transition-all duration-500"
+                                  style={{ width: `${Math.max(loyalty.progressPercent, loyalty.currentCycleHours > 0 ? 8 : 0)}%` }}
+                                />
+                              </div>
+                              <div className="flex items-center justify-between text-[11px] font-mono text-zinc-400">
+                                <span>0h</span>
+                                <span className="text-emerald-400 font-semibold">
+                                  {loyalty.remainingHours === 10 && loyalty.totalHours > 0
+                                    ? "🎉 Marco de 10h atingido! Novo ciclo iniciado."
+                                    : `Faltam ${loyalty.remainingHours}h para sua próxima 1h grátis!`}
+                                </span>
+                                <span>10h (🎁 1h Free)</span>
+                              </div>
+                            </div>
+                          </div>
+
+                          {/* MEUS CUPONS DE 1H GRÁTIS LIBERADOS */}
+                          <div className="bg-stone-900 border border-emerald-500/20 rounded-xl p-5 space-y-3">
+                            <h6 className="text-xs font-mono uppercase tracking-widest text-emerald-400 font-bold flex items-center gap-2">
+                              <Sparkles size={14} />
+                              Meus Cupons de 1h Grátis Liberados ({mergedRewardCoupons.length})
+                            </h6>
+                            {mergedRewardCoupons.length === 0 ? (
+                              <p className="text-xs text-zinc-400">
+                                Você ainda não possui cupons liberados. Acumule 10h de locação ou indique um amigo abaixo para ganhar 1h grátis (R$ 100,00 OFF)!
+                              </p>
+                            ) : (
+                              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                {mergedRewardCoupons.map((rc) => (
+                                  <div key={rc.id} className="bg-stone-950 border border-emerald-500/30 rounded-lg p-3.5 flex items-center justify-between gap-3">
+                                    <div className="min-w-0">
+                                      <span className="font-mono text-sm font-black text-white block">{rc.code}</span>
+                                      <span className="text-[11px] text-emerald-400 block truncate">{rc.label}</span>
+                                    </div>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        navigator.clipboard.writeText(rc.code);
+                                        setCopiedMediaUrl(rc.code);
+                                        setTimeout(() => setCopiedMediaUrl(null), 2000);
+                                      }}
+                                      className="bg-brand-red hover:bg-red-600 text-white text-[11px] font-semibold px-3 py-1.5 rounded-md cursor-pointer shrink-0"
+                                    >
+                                      {copiedMediaUrl === rc.code ? "✓ Copiado" : "Copiar"}
+                                    </button>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+
+                          {/* PROMOÇÃO 1: INDIQUE E GANHE */}
+                          <div className="bg-stone-900 border border-white/10 rounded-xl p-5 space-y-4">
+                            <div>
+                              <span className="text-[10px] font-mono uppercase tracking-widest text-brand-red font-bold block">
+                                Indique e Ganhe
+                              </span>
+                              <h6 className="font-display font-bold text-base text-white">
+                                Indique um Amigo e Ganhe 1 Hora Grátis
+                              </h6>
+                              <p className="text-xs text-zinc-400 mt-1">
+                                Cadastre o e-mail do seu amigo abaixo. Assim que ele fizer a <strong>primeira reserva</strong> usando esse e-mail, você recebe automaticamente um cupom de <strong>1 hora grátis (R$ 100,00 OFF)</strong> no seu e-mail e aqui no painel!
+                              </p>
+                            </div>
+
+                            {referralMsg && (
+                              <div className="bg-stone-950 border border-white/10 rounded-lg p-3 text-xs text-zinc-200">
+                                {referralMsg}
+                              </div>
+                            )}
+
+                            <form onSubmit={handleCreateReferral} className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                              <input
+                                type="email"
+                                required
+                                value={friendEmailInput}
+                                onChange={(e) => setFriendEmailInput(e.target.value)}
+                                placeholder="E-mail do amigo *"
+                                className="bg-stone-950 border border-white/10 rounded-lg px-3 py-2.5 text-xs text-white focus:outline-none focus:border-brand-red"
+                              />
+                              <input
+                                type="text"
+                                value={friendNameInput}
+                                onChange={(e) => setFriendNameInput(e.target.value)}
+                                placeholder="Nome do amigo (opcional)"
+                                className="bg-stone-950 border border-white/10 rounded-lg px-3 py-2.5 text-xs text-white focus:outline-none focus:border-brand-red"
+                              />
+                              <button
+                                type="submit"
+                                disabled={referralSubmitting}
+                                className="bg-brand-red hover:bg-red-600 disabled:opacity-50 text-white text-xs font-semibold px-4 py-2.5 rounded-lg cursor-pointer transition-colors"
+                              >
+                                {referralSubmitting ? "Registrando..." : "Indicar Amigo"}
+                              </button>
+                            </form>
+
+                            {myReferrals.length > 0 && (
+                              <div className="space-y-2 pt-2 border-t border-white/5">
+                                <span className="text-[10px] font-mono uppercase text-zinc-500 block">
+                                  Suas Indicações ({myReferrals.length})
+                                </span>
+                                {myReferrals.map((r) => (
+                                  <div key={r.id} className="bg-stone-950 border border-white/5 rounded-lg p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+                                    <div>
+                                      <span className="text-white font-medium">{r.friendEmail}</span>
+                                      {r.friendName && <span className="text-zinc-500 ml-2">({r.friendName})</span>}
+                                    </div>
+                                    <span className={cn(
+                                      "font-mono text-[10px] px-2.5 py-1 rounded font-bold w-fit",
+                                      r.status === "rewarded"
+                                        ? "bg-emerald-500/15 text-emerald-300"
+                                        : "bg-amber-500/15 text-amber-300"
+                                    )}>
+                                      {r.status === "rewarded"
+                                        ? `✅ Cupom Liberado: ${r.rewardCouponCode}`
+                                        : "⏳ Aguardando 1ª reserva do amigo"}
+                                    </span>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })()}
+
+                    {/* CLIENT: FOTOS & VÍDEOS DO ESTÚDIO (PARA ENVIAR AOS CLIENTES) */}
+                    {activeTab === "client-media" && (
+                      <div className="space-y-6">
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-white/10 pb-4">
+                          <div>
+                            <h5 className="font-display font-bold text-base text-white flex items-center gap-2">
+                              <ImageIcon size={18} className="text-brand-red" />
+                              Fotos & Vídeos Oficiais do Estúdio
+                            </h5>
+                            <p className="text-xs text-zinc-400 mt-0.5">
+                              Baixe as fotos ou compartilhe os vídeos do estúdio diretamente com seus clientes e produtores.
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={downloadingAllPhotos || spacePhotos.length === 0}
+                            onClick={handleDownloadAllPhotos}
+                            className="inline-flex items-center gap-2 bg-brand-red hover:bg-red-600 disabled:opacity-50 text-white text-xs font-semibold px-4 py-2.5 rounded-lg transition-colors cursor-pointer self-start sm:self-auto shadow-sm"
+                          >
+                            <Download size={14} />
+                            <span>{downloadingAllPhotos ? "Baixando fotos..." : `Baixar Todas as Fotos (${spacePhotos.length})`}</span>
+                          </button>
+                        </div>
+
+                        {/* Studio Videos Section */}
+                        {Array.isArray(conceptSettings.videoUrls) && conceptSettings.videoUrls.length > 0 && (
+                          <div className="space-y-3">
+                            <h6 className="font-mono text-[11px] uppercase tracking-widest text-amber-400 font-bold flex items-center gap-2">
+                              <Video size={14} />
+                              Vídeos do Estúdio ({conceptSettings.videoUrls.length})
+                            </h6>
+                            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                              {conceptSettings.videoUrls.map((vUrl: string, vIdx: number) => {
+                                const embedUrl = formatVideoEmbedUrl(vUrl);
+                                return (
+                                  <div key={vIdx} className="bg-stone-900 border border-white/10 rounded-xl overflow-hidden flex flex-col">
+                                    <div className="aspect-video bg-black">
+                                      <iframe
+                                        src={embedUrl}
+                                        title={`Vídeo do Estúdio ${vIdx + 1}`}
+                                        className="w-full h-full border-0"
+                                        allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+                                        allowFullScreen
+                                      />
+                                    </div>
+                                    <div className="p-3 flex items-center justify-between gap-2 bg-stone-950/60">
+                                      <span className="text-xs font-medium text-zinc-200 truncate">
+                                        Tour & Estrutura • Vídeo {vIdx + 1}
+                                      </span>
+                                      <div className="flex items-center gap-2 shrink-0">
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            navigator.clipboard.writeText(vUrl);
+                                            setCopiedMediaUrl(vUrl);
+                                            setTimeout(() => setCopiedMediaUrl(null), 2000);
+                                          }}
+                                          className="bg-stone-800 hover:bg-stone-700 text-zinc-200 text-[11px] px-2.5 py-1.5 rounded-md cursor-pointer transition-colors"
+                                        >
+                                          {copiedMediaUrl === vUrl ? "✓ Copiado" : "Copiar Link"}
+                                        </button>
+                                        <a
+                                          href={`https://wa.me/?text=${encodeURIComponent(`Confira o vídeo do Triângulo Estúdio (Centro de SP): ${vUrl}`)}`}
+                                          target="_blank"
+                                          rel="noopener noreferrer"
+                                          className="bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-semibold px-2.5 py-1.5 rounded-md transition-colors"
+                                        >
+                                          WhatsApp
+                                        </a>
+                                      </div>
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        )}
+
+                        {/* Studio Photos Grid */}
+                        <div className="space-y-3">
+                          <h6 className="font-mono text-[11px] uppercase tracking-widest text-zinc-400 font-bold flex items-center gap-2">
+                            <Camera size={14} className="text-brand-red" />
+                            Galeria de Fotos em Alta Qualidade ({spacePhotos.length})
+                          </h6>
+                          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3">
+                            {spacePhotos.map((photo, idx) => (
+                              <div key={idx} className="bg-stone-900 border border-white/10 rounded-xl overflow-hidden group flex flex-col">
+                                <div className="aspect-[4/3] bg-stone-950 overflow-hidden relative">
+                                  <img
+                                    src={photo.url}
+                                    alt={photo.caption || `Foto ${idx + 1} do Triângulo Estúdio`}
+                                    loading="lazy"
+                                    className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                                  />
+                                </div>
+                                <div className="p-2.5 flex items-center justify-between gap-2 mt-auto">
+                                  <span className="text-[11px] text-zinc-300 truncate" title={photo.caption}>
+                                    {photo.caption || `Foto ${idx + 1}`}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleDownloadSinglePhoto(photo.url, idx, photo.caption)}
+                                    className="bg-stone-800 hover:bg-brand-red text-white p-1.5 rounded-md transition-colors cursor-pointer shrink-0"
+                                    title="Baixar esta foto"
+                                  >
+                                    <Download size={13} />
+                                  </button>
                                 </div>
                               </div>
                             ))}
                           </div>
-                        )}
+                        </div>
                       </div>
+                    )}
+
+                    {/* CLIENT: REGRAS DE USO DO ESPAÇO */}
+                    {activeTab === "client-rules" && (
+                      <div className="space-y-5 max-w-3xl">
+                        <div className="border-b border-white/10 pb-4">
+                          <h5 className="font-display font-bold text-base text-white flex items-center gap-2">
+                            <Shield size={18} className="text-brand-red" />
+                            Regras de Uso do Triângulo Estúdio
+                          </h5>
+                          <p className="text-xs text-zinc-400 mt-0.5">
+                            Leia atentamente antes da sua sessão para garantir uma produção tranquila e sem imprevistos.
+                          </p>
+                        </div>
+
+                        {/* DESTAQUE OBRIGATÓRIO: PONTUALIDADE E ATRASOS */}
+                        <div className="bg-red-950/50 border-2 border-brand-red/70 rounded-xl p-5 space-y-2 shadow-lg">
+                          <div className="flex items-center gap-2 text-brand-red font-mono text-xs uppercase font-bold tracking-wider">
+                            <AlertTriangle size={18} />
+                            <span>Regra Importante — Horário & Atrasos</span>
+                          </div>
+                          <p className="text-sm text-white font-semibold leading-relaxed">
+                            O horário da locação conta rigorosamente a partir do horário agendado. Atrasos na chegada do cliente, modelos ou equipe NÃO serão descontados nem compensados ao final do período contratado.
+                          </p>
+                          <p className="text-xs text-red-200/80 leading-relaxed">
+                            Recomendamos chegar com 10 minutos de antecedência para conferência de portaria e aproveitamento total do seu tempo no estúdio.
+                          </p>
+                        </div>
+
+                        {/* DESTAQUE OBRIGATÓRIO: REMARCAÇÃO (48H / 30 DIAS) E CANCELAMENTO */}
+                        <div className="bg-amber-950/35 border-2 border-amber-500/50 rounded-xl p-5 space-y-2.5 shadow-lg">
+                          <div className="flex items-center gap-2 text-amber-400 font-mono text-xs uppercase font-bold tracking-wider">
+                            <Calendar size={17} strokeWidth={1.75} aria-hidden="true" />
+                            <span>Regra de Remarcação (48h / 30 dias) & Cancelamento</span>
+                          </div>
+                          <ul className="space-y-1.5 text-xs sm:text-sm text-zinc-200 leading-relaxed">
+                            <li>
+                              • <strong className="text-white">Remarcação (antecedência mínima de 48h):</strong> só pode ser solicitada até <strong>48 horas antes</strong> da data agendada. Fora desse prazo, <strong>perde-se o valor pago na reserva (sinal)</strong>.
+                            </li>
+                            <li>
+                              • <strong className="text-white">Prazo de 30 dias para remarcação:</strong> a nova data deve ser escolhida e utilizada dentro de um período máximo de <strong>30 dias</strong>.
+                            </li>
+                            <li>
+                              • <strong className="text-white">Cancelamento sem restituição:</strong> cancelamentos de data <strong>não restituem</strong> o valor da reserva; o valor pago fica disponível como <strong>saldo/crédito válido por 30 dias</strong> (desde que avisado com 48h de antecedência).
+                            </li>
+                          </ul>
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                          <div className="bg-stone-900 border border-white/10 rounded-xl p-4 space-y-1.5">
+                            <h6 className="text-xs font-bold text-white uppercase font-mono">1. Privacidade & Exclusividade</h6>
+                            <p className="text-xs text-zinc-400 leading-relaxed">
+                              Os 90m² do estúdio (fundo infinito, quarto cênico, varanda, banheiro e copa) ficam reservados exclusivamente para sua produção durante o período contratado.
+                            </p>
+                          </div>
+                          <div className="bg-stone-900 border border-white/10 rounded-xl p-4 space-y-1.5">
+                            <h6 className="text-xs font-bold text-white uppercase font-mono">2. Sinal de Reserva & Crédito</h6>
+                            <p className="text-xs text-zinc-400 leading-relaxed">
+                              A data é garantida mediante sinal de R$ 100,00. Não há estorno em caso de cancelamento — o valor permanece como saldo por 30 dias para reagendamento (respeitando 48h de antecedência).
+                            </p>
+                          </div>
+                          <div className="bg-stone-900 border border-white/10 rounded-xl p-4 space-y-1.5">
+                            <h6 className="text-xs font-bold text-white uppercase font-mono">3. Cuidado com Fundo Infinito & Equipamentos</h6>
+                            <p className="text-xs text-zinc-400 leading-relaxed">
+                              Proteja solados de calçados ao pisar no ciclorama branco e utilize as tochas Godox e cenários com zelo. Danos materiais são de responsabilidade do locatário.
+                            </p>
+                          </div>
+                          <div className="bg-stone-900 border border-white/10 rounded-xl p-4 space-y-1.5">
+                            <h6 className="text-xs font-bold text-white uppercase font-mono">4. Encerramento & Capacidade</h6>
+                            <p className="text-xs text-zinc-400 leading-relaxed">
+                              O estúdio suporta até 15 pessoas simultaneamente. A desmontagem e liberação do espaço devem ocorrer dentro do horário contratado.
+                            </p>
+                          </div>
+                        </div>
+
+                        <div className="pt-2 flex flex-wrap gap-3">
+                          <a
+                            href="https://triangulofotoclub.com.br/locacao/estudio/pdf%20locac%CC%A7a%CC%83o.pdf"
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-2 bg-stone-800 hover:bg-stone-700 text-white border border-white/10 text-xs font-semibold px-4 py-2.5 rounded-lg transition-colors"
+                          >
+                            <FileText size={14} className="text-emerald-400" />
+                            <span>Abrir Manual Completo do Estúdio (PDF)</span>
+                          </a>
+                          <a
+                            href="#reservar"
+                            onClick={onClose}
+                            className="inline-flex items-center gap-2 bg-brand-red hover:bg-red-600 text-white text-xs font-semibold px-4 py-2.5 rounded-lg transition-colors"
+                          >
+                            <Calendar size={14} />
+                            <span>Fazer Novo Agendamento</span>
+                          </a>
+                        </div>
+                      </div>
+                    )}
+
+                    {/* ADMIN: GERENCIAMENTO DE LOGO & FAVICON */}
+                    {activeTab === "admin-branding" && (
+                      <form onSubmit={handleSaveBranding} className="space-y-6 max-w-3xl">
+                        <div className="border-b border-white/10 pb-4">
+                          <h5 className="font-display font-bold text-base text-white flex items-center gap-2">
+                            <ImageIcon size={18} className="text-brand-red" />
+                            Gerenciamento de Logo & Favicon
+                          </h5>
+                          <p className="text-xs text-zinc-400 mt-0.5">
+                            Atualize a logo principal do site, a logo usada no Contrato de Locação em PDF e o favicon exibido na aba do navegador.
+                          </p>
+                        </div>
+
+                        {brandingSaveMsg && (
+                          <div className="bg-emerald-950/60 border border-emerald-500/40 text-emerald-300 p-3 rounded-lg text-xs font-medium">
+                            {brandingSaveMsg}
+                          </div>
+                        )}
+
+                        {/* Logo Principal */}
+                        <div className="bg-stone-900 border border-white/10 rounded-xl p-5 space-y-4">
+                          <div className="flex items-center justify-between gap-4">
+                            <div>
+                              <h6 className="text-xs font-bold text-white uppercase font-mono">Logo Principal (Navbar & Rodapé)</h6>
+                              <p className="text-[11px] text-zinc-400">Recomendado PNG/WebP transparente.</p>
+                            </div>
+                            <div className="bg-stone-950 border border-white/10 rounded-lg p-2.5 h-14 min-w-[80px] flex items-center justify-center">
+                              <img src={brandingSettings.logoUrl} alt="Prévia Logo" className="max-h-10 w-auto object-contain" />
+                            </div>
+                          </div>
+
+                          <div className="flex flex-col sm:flex-row gap-2">
+                            <input
+                              type="text"
+                              value={brandingSettings.logoUrl}
+                              onChange={(e) => setBrandingSettings({ ...brandingSettings, logoUrl: e.target.value })}
+                              placeholder="https://... ou /api/media/..."
+                              className="flex-1 bg-stone-950 border border-white/10 rounded-lg px-3 py-2 text-xs text-white font-mono"
+                            />
+                            <label className="bg-stone-800 hover:bg-stone-700 text-white text-xs font-semibold px-3.5 py-2 rounded-lg cursor-pointer inline-flex items-center justify-center gap-1.5 shrink-0">
+                              <Upload size={14} />
+                              <span>{isUploadingBranding === "logo" ? "Enviando..." : "Subir Logo"}</span>
+                              <input
+                                type="file"
+                                accept="image/png,image/webp,image/jpeg"
+                                className="hidden"
+                                onChange={async (e) => {
+                                  const f = e.target.files?.[0];
+                                  if (!f) return;
+                                  setIsUploadingBranding("logo");
+                                  try {
+                                    const opt = await processAndOptimizeImageFile(f, "logo");
+                                    setBrandingSettings((prev) => ({ ...prev, logoUrl: opt.webpUrl }));
+                                    showPanelToast(`Logo otimizada automaticamente (${opt.originalSizeKb} KB → ${opt.webpSizeKb} KB em WebP Retina).`, "success");
+                                  } finally {
+                                    setIsUploadingBranding(null);
+                                  }
+                                }}
+                              />
+                            </label>
+                          </div>
+                        </div>
+
+                        {/* Logo do Contrato PDF */}
+                        <div className="bg-stone-900 border border-white/10 rounded-xl p-5 space-y-4">
+                          <div className="flex items-center justify-between gap-4">
+                            <div>
+                              <h6 className="text-xs font-bold text-white uppercase font-mono">Logo do Contrato de Locação (Canto Superior Esquerdo)</h6>
+                              <p className="text-[11px] text-zinc-400">Exibida no topo esquerdo do contrato e do PDF gerado.</p>
+                            </div>
+                            <div className="bg-stone-950 border border-white/10 rounded-lg p-2.5 h-14 min-w-[80px] flex items-center justify-center">
+                              <img src={brandingSettings.contractLogoUrl || brandingSettings.logoUrl} alt="Prévia Logo Contrato" className="max-h-10 w-auto object-contain" />
+                            </div>
+                          </div>
+
+                          <div className="flex flex-col sm:flex-row gap-2">
+                            <input
+                              type="text"
+                              value={brandingSettings.contractLogoUrl}
+                              onChange={(e) => setBrandingSettings({ ...brandingSettings, contractLogoUrl: e.target.value })}
+                              placeholder="https://... ou /api/media/..."
+                              className="flex-1 bg-stone-950 border border-white/10 rounded-lg px-3 py-2 text-xs text-white font-mono"
+                            />
+                            <label className="bg-stone-800 hover:bg-stone-700 text-white text-xs font-semibold px-3.5 py-2 rounded-lg cursor-pointer inline-flex items-center justify-center gap-1.5 shrink-0">
+                              <Upload size={14} />
+                              <span>{isUploadingBranding === "contract" ? "Enviando..." : "Subir Logo PDF"}</span>
+                              <input
+                                type="file"
+                                accept="image/png,image/webp,image/jpeg"
+                                className="hidden"
+                                onChange={async (e) => {
+                                  const f = e.target.files?.[0];
+                                  if (!f) return;
+                                  setIsUploadingBranding("contract");
+                                  try {
+                                    const opt = await processAndOptimizeImageFile(f, "contract_logo");
+                                    setBrandingSettings((prev) => ({ ...prev, contractLogoUrl: opt.webpUrl }));
+                                    showPanelToast(`Logo do Contrato otimizada em PNG nítido (${opt.originalSizeKb} KB → ${opt.webpSizeKb} KB).`, "success");
+                                  } finally {
+                                    setIsUploadingBranding(null);
+                                  }
+                                }}
+                              />
+                            </label>
+                          </div>
+                        </div>
+
+                        {/* Favicon do Site */}
+                        <div className="bg-stone-900 border border-white/10 rounded-xl p-5 space-y-4">
+                          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                            <div>
+                              <h6 className="text-xs font-bold text-white uppercase font-mono">Favicon do Site (Ícone da Aba do Navegador)</h6>
+                              <p className="text-[11px] text-zinc-400">O padrão preto (/favicon.svg) oferece alto contraste em abas claras e escuras.</p>
+                            </div>
+                            <div className="flex items-center gap-2 shrink-0">
+                              <div className="bg-white border border-zinc-300 rounded-lg px-2.5 py-1.5 flex items-center gap-1.5" title="Prévia em aba clara">
+                                <img src={brandingSettings.faviconUrl} alt="Favicon claro" className="w-5 h-5 object-contain" />
+                                <span className="text-[10px] text-zinc-800 font-medium">Aba Clara</span>
+                              </div>
+                              <div className="bg-zinc-900 border border-white/15 rounded-lg px-2.5 py-1.5 flex items-center gap-1.5" title="Prévia em aba escura">
+                                <img src={brandingSettings.faviconUrl} alt="Favicon escuro" className="w-5 h-5 object-contain" />
+                                <span className="text-[10px] text-zinc-200 font-medium">Aba Escura</span>
+                              </div>
+                            </div>
+                          </div>
+
+                          <div className="flex flex-col sm:flex-row gap-2">
+                            <input
+                              type="text"
+                              value={brandingSettings.faviconUrl}
+                              onChange={(e) => setBrandingSettings({ ...brandingSettings, faviconUrl: e.target.value })}
+                              placeholder="/favicon.svg ou URL de imagem"
+                              className="flex-1 bg-stone-950 border border-white/10 rounded-lg px-3 py-2 text-xs text-white font-mono"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => setBrandingSettings((prev) => ({ ...prev, faviconUrl: "/favicon.svg" }))}
+                              className="bg-stone-800 hover:bg-stone-700 text-zinc-200 border border-white/10 text-xs font-medium px-3 py-2 rounded-lg cursor-pointer shrink-0"
+                            >
+                              Usar Preto Padrão
+                            </button>
+                            <label className="bg-stone-800 hover:bg-stone-700 text-white text-xs font-semibold px-3.5 py-2 rounded-lg cursor-pointer inline-flex items-center justify-center gap-1.5 shrink-0">
+                              <Upload size={14} />
+                              <span>{isUploadingBranding === "favicon" ? "Enviando..." : "Subir Favicon"}</span>
+                              <input
+                                type="file"
+                                accept="image/png,image/webp,image/jpeg,image/x-icon"
+                                className="hidden"
+                                onChange={async (e) => {
+                                  const f = e.target.files?.[0];
+                                  if (!f) return;
+                                  setIsUploadingBranding("favicon");
+                                  try {
+                                    const opt = await processAndOptimizeImageFile(f, "favicon");
+                                    setBrandingSettings((prev) => ({
+                                      ...prev,
+                                      faviconUrl: opt.webpUrl,
+                                      appleTouchIconUrl: opt.appleTouchUrl || opt.webpUrl,
+                                    }));
+                                    showPanelToast(`Favicon 1:1 otimizado (64×64 + 180×180 Apple Touch • ${opt.webpSizeKb} KB).`, "success");
+                                  } finally {
+                                    setIsUploadingBranding(null);
+                                  }
+                                }}
+                              />
+                            </label>
+                          </div>
+                        </div>
+
+                        <button
+                          type="submit"
+                          className="bg-brand-red hover:bg-red-600 text-white font-semibold text-xs px-6 py-3 rounded-lg transition-colors cursor-pointer shadow-sm"
+                        >
+                          Salvar Logo & Favicon
+                        </button>
+                      </form>
                     )}
 
                     {/* CLIENT: WRITE TESTIMONIAL */}
@@ -2773,121 +4299,797 @@ export default function CustomerPanel({ isOpen, onClose, initialBookingToPay, on
                   </div>
                 )}
 
-                    {/* ADMIN: LOCAÇÕES, AGENDA & MÉTRICAS (UNIFIED MODULE) */}
-                    {(activeTab === "admin-bookings" || activeTab === "admin-analytics") && (
-                      <div className="space-y-6">
-                        {/* SUB-TABS SWITCHER */}
-                        <div className="flex flex-wrap items-center gap-2 p-1.5 bg-stone-900 border border-white/10 rounded-lg w-fit">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setBookingsSubTab("bookings");
-                              setActiveTab("admin-bookings");
-                            }}
-                            className={cn(
-                              "px-4 py-2 rounded-md font-mono text-xs font-bold flex items-center gap-2 transition-all cursor-pointer",
-                              (bookingsSubTab === "bookings" && activeTab !== "admin-analytics")
-                                ? "bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 shadow-sm"
-                                : "text-zinc-400 hover:text-white hover:bg-white/5 border border-transparent"
-                            )}
-                          >
-                            <Calendar size={14} className="text-emerald-400" />
-                            <span>Gerenciamento de Locações & Agenda ({allBookings.length})</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setBookingsSubTab("analytics");
-                              setActiveTab("admin-bookings");
-                            }}
-                            className={cn(
-                              "px-4 py-2 rounded-md font-mono text-xs font-bold flex items-center gap-2 transition-all cursor-pointer",
-                              (bookingsSubTab === "analytics" || activeTab === "admin-analytics")
-                                ? "bg-brand-red/20 text-white border border-brand-red/40 shadow-sm"
-                                : "text-zinc-400 hover:text-white hover:bg-white/5 border border-transparent"
-                            )}
-                          >
-                            <BarChart2 size={14} className="text-brand-red" />
-                            <span>Métricas, Faturamento & Analytics</span>
-                          </button>
+                    {/* ADMIN: CUPONS & PROMOÇÕES */}
+                    {activeTab === "admin-coupons" && (
+                      <div className="space-y-6 max-w-3xl">
+                        <div className="border-b border-white/10 pb-4">
+                          <h5 className="font-display font-bold text-base text-white flex items-center gap-2">
+                            <Sparkles size={18} className="text-brand-red" />
+                            Cupons de Desconto & Promoções
+                          </h5>
+                          <p className="text-xs text-zinc-400 mt-0.5">
+                            Crie códigos promocionais para campanhas no Instagram, Google Ads ou fidelidade de fotógrafos recorrentes.
+                          </p>
                         </div>
 
-                        {(bookingsSubTab === "analytics" || activeTab === "admin-analytics") ? (
-                          <AdminAnalyticsDashboard bookings={allBookings} />
-                        ) : (
-                          <div className="space-y-4">
-                            <div className="flex items-center justify-between">
-                              <h5 className="font-display font-bold text-xs uppercase tracking-widest text-emerald-400">Gerenciamento Geral de Locações</h5>
-                              <span className="font-mono text-[10px] text-zinc-500 uppercase">{allBookings.length} locações gravadas</span>
+                        {couponSaveMsg && (
+                          <div className="bg-emerald-950/60 border border-emerald-500/40 text-emerald-300 p-3 rounded-lg text-xs">
+                            {couponSaveMsg}
+                          </div>
+                        )}
+
+                        <form
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            const code = newCouponCode.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, "");
+                            if (!code || newCouponValue <= 0) return;
+                            const next: CouponItem[] = [
+                              {
+                                code,
+                                type: newCouponType,
+                                value: Number(newCouponValue),
+                                label: newCouponLabel.trim() || (newCouponType === "percent" ? `${newCouponValue}% OFF` : `R$ ${newCouponValue},00 OFF`),
+                                active: true,
+                              },
+                              ...couponsList.filter((c) => c.code !== code),
+                            ];
+                            setNewCouponCode("");
+                            setNewCouponLabel("");
+                            persistCoupons(next, `✅ Cupom ${code} salvo e ativo!`);
+                          }}
+                          className="bg-stone-900 border border-white/10 rounded-xl p-5 space-y-4"
+                        >
+                          <h6 className="text-xs font-mono uppercase text-zinc-300 font-bold">Novo Cupom Promocional</h6>
+                          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                            <input
+                              type="text"
+                              required
+                              value={newCouponCode}
+                              onChange={(e) => setNewCouponCode(e.target.value.toUpperCase())}
+                              placeholder="Código (ex: VIP20)"
+                              className="bg-stone-950 border border-white/10 rounded-lg px-3 py-2 text-xs font-mono text-white uppercase"
+                            />
+                            <select
+                              value={newCouponType}
+                              onChange={(e) => setNewCouponType(e.target.value as "percent" | "fixed")}
+                              className="bg-stone-950 border border-white/10 rounded-lg px-3 py-2 text-xs text-white"
+                            >
+                              <option value="percent">Percentual (%)</option>
+                              <option value="fixed">Valor Fixo (R$)</option>
+                            </select>
+                            <input
+                              type="number"
+                              required
+                              min={1}
+                              value={newCouponValue}
+                              onChange={(e) => setNewCouponValue(Number(e.target.value))}
+                              placeholder="Valor"
+                              className="bg-stone-950 border border-white/10 rounded-lg px-3 py-2 text-xs font-mono text-white"
+                            />
+                            <input
+                              type="text"
+                              value={newCouponLabel}
+                              onChange={(e) => setNewCouponLabel(e.target.value)}
+                              placeholder="Descrição curta"
+                              className="bg-stone-950 border border-white/10 rounded-lg px-3 py-2 text-xs text-white"
+                            />
+                          </div>
+                          <button
+                            type="submit"
+                            className="bg-brand-red hover:bg-red-600 text-white text-xs font-semibold px-4 py-2 rounded-lg cursor-pointer inline-flex items-center gap-1.5"
+                          >
+                            <Plus size={14} />
+                            <span>Adicionar Cupom</span>
+                          </button>
+                        </form>
+
+                        <div className="space-y-2.5">
+                          {couponsList.map((c) => (
+                            <div key={c.code} className="bg-stone-900 border border-white/10 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                              <div>
+                                <div className="flex items-center gap-2">
+                                  <span className="font-mono text-xs font-bold text-white bg-white/5 px-2.5 py-0.5 rounded">{c.code}</span>
+                                  <span className={cn("text-[10px] font-mono px-2 py-0.5 rounded", c.active ? "bg-emerald-500/15 text-emerald-300" : "bg-zinc-800 text-zinc-400")}>
+                                    {c.active ? "ATIVO" : "PAUSADO"}
+                                  </span>
+                                </div>
+                                <p className="text-xs text-zinc-400 mt-1">
+                                  {c.label} • Desconto: {c.type === "percent" ? `${c.value}%` : `R$ ${c.value},00`}
+                                </p>
+                              </div>
+                              <div className="flex items-center gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const next = couponsList.map((item) => item.code === c.code ? { ...item, active: !item.active } : item);
+                                    persistCoupons(next, `Cupom ${c.code} atualizado.`);
+                                  }}
+                                  className="bg-stone-800 hover:bg-stone-700 text-zinc-200 text-xs px-3 py-1.5 rounded-lg cursor-pointer"
+                                >
+                                  {c.active ? "Pausar" : "Ativar"}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const next = couponsList.filter((item) => item.code !== c.code);
+                                    persistCoupons(next, `Cupom ${c.code} removido.`);
+                                  }}
+                                  className="bg-red-600 hover:bg-red-500 text-white text-xs px-3 py-1.5 rounded-lg cursor-pointer inline-flex items-center gap-1"
+                                >
+                                  <Trash2 size={12} />
+                                  <span>Excluir</span>
+                                </button>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+
+                        {/* ADMIN: INDIQUE E GANHE (GERENCIAMENTO DE INDICAÇÕES) */}
+                        <div className="pt-4 border-t border-white/10 space-y-3">
+                          <h6 className="font-display font-bold text-sm text-white flex items-center gap-2">
+                            <Users size={16} className="text-amber-400" />
+                            Indique e Ganhe — Indicações Cadastradas ({allReferrals.length})
+                          </h6>
+                          {allReferrals.length === 0 ? (
+                            <p className="text-xs text-zinc-500">Nenhuma indicação registrada ainda.</p>
+                          ) : (
+                            <div className="space-y-2.5">
+                              {allReferrals.map((ref) => (
+                                <div key={ref.id} className="bg-stone-900 border border-white/10 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                                  <div className="text-xs space-y-0.5">
+                                    <p className="text-white font-semibold">
+                                      {ref.referrerName} <span className="text-zinc-400 font-normal">({ref.referrerEmail})</span>
+                                    </p>
+                                    <p className="text-zinc-400">
+                                      Indicou: <strong className="text-emerald-300">{ref.friendEmail}</strong> {ref.friendName ? `(${ref.friendName})` : ""}
+                                    </p>
+                                  </div>
+                                  <div className="flex items-center gap-2 shrink-0">
+                                    {ref.status === "rewarded" ? (
+                                      <span className="bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 font-mono text-[10px] px-2.5 py-1 rounded font-bold">
+                                        ✅ Cupom: {ref.rewardCouponCode}
+                                      </span>
+                                    ) : (
+                                      <button
+                                        type="button"
+                                        onClick={() => handleAdminIssueRewardCoupon({
+                                          userId: ref.referrerUid,
+                                          userEmail: ref.referrerEmail,
+                                          userName: ref.referrerName,
+                                          source: "referral",
+                                          referralId: ref.id,
+                                          friendEmail: ref.friendEmail,
+                                        })}
+                                        className="bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold px-3 py-1.5 rounded-lg cursor-pointer"
+                                      >
+                                        Liberar Cupom 1h Grátis
+                                      </button>
+                                    )}
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+
+                        {/* ADMIN: FIDELIDADE 10H (HORAS ACUMULADAS POR CLIENTE) */}
+                        <div className="pt-4 border-t border-white/10 space-y-3">
+                          <h6 className="font-display font-bold text-sm text-white flex items-center gap-2">
+                            <Award size={16} className="text-emerald-400" />
+                            Fidelidade 10h — Progresso dos Clientes
+                          </h6>
+                          {(() => {
+                            const byClient: Record<string, { userId: string; email: string; name: string; bookings: Booking[] }> = {};
+                            allBookings.forEach((b) => {
+                              const key = (b.clientEmail || b.userId || "").toLowerCase();
+                              if (!key) return;
+                              if (!byClient[key]) {
+                                byClient[key] = { userId: b.userId || key, email: b.clientEmail || "", name: b.clientName || key, bookings: [] };
+                              }
+                              byClient[key].bookings.push(b);
+                            });
+                            const clientRows = Object.values(byClient)
+                              .map((c) => {
+                                const prog = computeLoyaltyProgress(c.bookings);
+                                const issuedFromRewards = allRewardCoupons.filter(
+                                  (rc) => rc.source === "loyalty_10h" && (rc.userId === c.userId || rc.userEmail.toLowerCase() === c.email.toLowerCase())
+                                ).length;
+                                const issuedFromGlobal = couponsList.filter(
+                                  (gc) => gc.source === "loyalty_10h" && (gc.userId === c.userId || (gc.userEmail || "").toLowerCase() === c.email.toLowerCase())
+                                ).length;
+                                const issuedCount = Math.max(issuedFromRewards, issuedFromGlobal);
+                                return { ...c, ...prog, issuedCount };
+                              })
+                              .sort((a, b) => b.totalHours - a.totalHours);
+
+                            if (clientRows.length === 0) {
+                              return <p className="text-xs text-zinc-500">Nenhuma locação contabilizada ainda.</p>;
+                            }
+
+                            return (
+                              <div className="space-y-2.5">
+                                {clientRows.map((c) => {
+                                  const pendingRewards = Math.max(0, c.earnedCycles - c.issuedCount);
+                                  return (
+                                    <div key={c.email || c.userId} className="bg-stone-900 border border-white/10 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                                      <div className="flex-1 min-w-0 space-y-1.5">
+                                        <div className="flex items-center justify-between gap-2">
+                                          <p className="text-xs text-white font-semibold truncate">
+                                            {c.name} <span className="text-zinc-400 font-normal">({c.email})</span>
+                                          </p>
+                                          <span className="font-mono text-xs text-amber-300 font-bold shrink-0">
+                                            {c.totalHours}h totais ({c.currentCycleHours}/10h)
+                                          </span>
+                                        </div>
+                                        <div className="w-full h-2 bg-stone-950 rounded-full overflow-hidden border border-white/5">
+                                          <div
+                                            className="h-full bg-gradient-to-r from-brand-red to-emerald-400"
+                                            style={{ width: `${c.progressPercent}%` }}
+                                          />
+                                        </div>
+                                        <p className="text-[10px] font-mono text-zinc-400">
+                                          Cupons 10h liberados: {c.issuedCount} {pendingRewards > 0 ? `• 🎁 ${pendingRewards} pendente(s) de liberação!` : ""}
+                                        </p>
+                                      </div>
+
+                                      <button
+                                        type="button"
+                                        onClick={() => handleAdminIssueRewardCoupon({
+                                          userId: c.userId,
+                                          userEmail: c.email,
+                                          userName: c.name,
+                                          source: "loyalty_10h",
+                                          milestoneHours: Math.max(10, (c.issuedCount + 1) * 10),
+                                        })}
+                                        className={cn(
+                                          "text-xs font-semibold px-3.5 py-2 rounded-lg cursor-pointer shrink-0 transition-colors",
+                                          pendingRewards > 0
+                                            ? "bg-emerald-600 hover:bg-emerald-500 text-white shadow-sm"
+                                            : "bg-stone-800 hover:bg-stone-700 text-zinc-200 border border-white/10"
+                                        )}
+                                      >
+                                        {pendingRewards > 0 ? "🎁 Liberar 1h Grátis" : "Emitir Cupom 1h"}
+                                      </button>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            );
+                          })()}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* ADMIN: MÉTRICAS & RELATÓRIOS */}
+                    {activeTab === "admin-analytics" && (
+                      <div className="space-y-4">
+                        <AdminAnalyticsDashboard bookings={allBookings} />
+                      </div>
+                    )}
+
+                    {/* ADMIN: GERENCIAMENTO DE LOCAÇÕES (DA ÚLTIMA FEITA ATÉ A MAIS ANTIGA) */}
+                    {activeTab === "admin-bookings" && (() => {
+                      const q = bookingSearchQuery.trim().toLowerCase();
+                      const visibleBookings = [...allBookings]
+                        .filter((b) => {
+                          if (bookingStatusFilter !== "Todas" && b.status !== bookingStatusFilter) return false;
+                          if (!q) return true;
+                          return (
+                            (b.clientName || "").toLowerCase().includes(q) ||
+                            (b.clientEmail || "").toLowerCase().includes(q) ||
+                            (b.id || "").toLowerCase().includes(q) ||
+                            (b.date || "").toLowerCase().includes(q)
+                          );
+                        })
+                        .sort((a, b) => {
+                          if (bookingSortMode === "latest_created") {
+                            return parseCreatedTime(b.createdAt, b.date, b.timeSlot) - parseCreatedTime(a.createdAt, a.date, a.timeSlot);
+                          }
+                          const diff = parseBookingScheduleTime(a.date, a.timeSlot) - parseBookingScheduleTime(b.date, b.timeSlot);
+                          return bookingSortMode === "schedule_asc" ? diff : -diff;
+                        });
+
+                      const reservedCount = allBookings.filter((b) => b.status === "Reservada").length;
+                      const pendingCount = allBookings.filter((b) => b.status === "Pendente" || b.status === "Simulada").length;
+                      const paidCount = allBookings.filter((b) => b.depositPaid).length;
+
+                      return (
+                        <div className="space-y-5">
+                          {/* Clean Header */}
+                          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-white/10 pb-4">
+                            <div>
+                              <h5 className="font-display font-bold text-base text-white flex items-center gap-2">
+                                <Calendar size={18} className="text-brand-red" />
+                                Gerenciamento de Locações
+                              </h5>
+                              <p className="text-xs text-zinc-400 mt-0.5">
+                                {bookingSortMode === "latest_created"
+                                  ? "Exibindo da última reserva feita até a mais antiga"
+                                  : bookingSortMode === "schedule_desc"
+                                  ? "Ordenado por data de agendamento (mais recente → mais antiga)"
+                                  : "Ordenado por data de agendamento (próximas primeiro)"}{" "}
+                                • {visibleBookings.length} de {allBookings.length}
+                              </p>
                             </div>
 
-                            <div className="space-y-3">
-                              {allBookings.map((b) => (
-                                <div key={b.id} className="bg-stone-900 border border-white/10 p-4 rounded space-y-3">
-                                  <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-2">
-                                    <div>
-                                      <span className="font-mono text-[9px] bg-white/5 text-zinc-400 px-2 py-0.5 rounded font-bold uppercase">Ref: #{b.id}</span>
-                                      <h6 className="font-bold text-sm text-white mt-1">{b.clientName} ({b.clientEmail})</h6>
-                                      <p className="text-zinc-400 text-xs font-mono">{b.spaceName} • {b.date} • {b.timeSlot} ({b.durationHours}h)</p>
-                                    </div>
-                                    <div className="text-right">
-                                      <span className="font-mono text-xs font-bold text-brand-red block">R$ {b.totalPrice?.toFixed(2)}</span>
-                                      <span className="text-[10px] font-mono text-emerald-400 block">{b.depositPaid ? "✅ Sinal Pago" : "🔴 Sinal Pendente"}</span>
-                                    </div>
-                                  </div>
+                            <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
+                              <button
+                                type="button"
+                                onClick={() => handleExportBookingsCsv(visibleBookings)}
+                                className="inline-flex items-center gap-1.5 bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-semibold px-3 py-2 rounded-lg cursor-pointer transition-colors"
+                                title="Exportar lista filtrada para Excel/CSV"
+                              >
+                                <Download size={13} />
+                                <span>Exportar CSV</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setShowBlockForm((prev) => !prev)}
+                                className="inline-flex items-center gap-1.5 bg-stone-800 hover:bg-stone-700 text-amber-300 border border-amber-500/30 text-[11px] font-semibold px-3 py-2 rounded-lg cursor-pointer transition-colors"
+                              >
+                                <Lock size={13} />
+                                <span>Bloquear Horário ({manualBlocks.length})</span>
+                              </button>
+                              <div className="flex items-center gap-1 bg-stone-900 border border-white/10 p-1 rounded-lg">
+                                <button
+                                  type="button"
+                                  onClick={() => setBookingSortMode("latest_created")}
+                                  className={cn(
+                                    "px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer",
+                                    bookingSortMode === "latest_created" ? "bg-brand-red text-white" : "text-zinc-400 hover:text-white"
+                                  )}
+                                >
+                                  Última → Antiga
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setBookingSortMode("schedule_desc")}
+                                  className={cn(
+                                    "px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer",
+                                    bookingSortMode === "schedule_desc" ? "bg-brand-red text-white" : "text-zinc-400 hover:text-white"
+                                  )}
+                                >
+                                  Data ↓
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setBookingSortMode("schedule_asc")}
+                                  className={cn(
+                                    "px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer",
+                                    bookingSortMode === "schedule_asc" ? "bg-brand-red text-white" : "text-zinc-400 hover:text-white"
+                                  )}
+                                >
+                                  Data ↑
+                                </button>
+                              </div>
+                            </div>
+                          </div>
 
-                                  <div className="border-t border-white/5 pt-3 flex flex-wrap items-center justify-between gap-2">
-                                    <div className="flex items-center gap-2 flex-wrap">
-                                      <span className="text-[10px] font-mono text-zinc-500 uppercase">Status:</span>
+                          {/* Collapsible Manual Slot Blocker */}
+                          {showBlockForm && (
+                            <div className="bg-stone-900 border border-amber-500/30 rounded-xl p-4 space-y-3">
+                              <div className="flex items-center justify-between">
+                                <h6 className="text-xs font-mono uppercase text-amber-300 font-bold flex items-center gap-1.5">
+                                  <Lock size={13} />
+                                  Bloqueio Manual de Agenda (Manutenção / Evento Interno)
+                                </h6>
+                                <button
+                                  type="button"
+                                  onClick={() => setShowBlockForm(false)}
+                                  className="text-zinc-400 hover:text-white text-xs cursor-pointer"
+                                >
+                                  Fechar ✕
+                                </button>
+                              </div>
+                              {blockMsg && <p className="text-xs text-emerald-400">{blockMsg}</p>}
+                              <form onSubmit={handleCreateManualBlock} className="grid grid-cols-1 sm:grid-cols-4 gap-2.5">
+                                <input
+                                  type="date"
+                                  required
+                                  value={blockDate}
+                                  onChange={(e) => setBlockDate(e.target.value)}
+                                  className="bg-stone-950 border border-white/10 rounded-lg px-3 py-2 text-xs font-mono text-white"
+                                />
+                                <input
+                                  type="time"
+                                  required
+                                  value={blockStart}
+                                  onChange={(e) => setBlockStart(e.target.value)}
+                                  className="bg-stone-950 border border-white/10 rounded-lg px-3 py-2 text-xs font-mono text-white"
+                                />
+                                <input
+                                  type="time"
+                                  required
+                                  value={blockEnd}
+                                  onChange={(e) => setBlockEnd(e.target.value)}
+                                  className="bg-stone-950 border border-white/10 rounded-lg px-3 py-2 text-xs font-mono text-white"
+                                />
+                                <button
+                                  type="submit"
+                                  className="bg-amber-600 hover:bg-amber-500 text-white text-xs font-semibold px-3 py-2 rounded-lg cursor-pointer"
+                                >
+                                  Bloquear Faixa
+                                </button>
+                              </form>
+                              {manualBlocks.length > 0 && (
+                                <div className="flex flex-wrap gap-2 pt-2 border-t border-white/5">
+                                  {manualBlocks.map((mb) => (
+                                    <span key={mb.id} className="inline-flex items-center gap-2 bg-stone-950 border border-amber-500/30 text-amber-200 text-[11px] font-mono px-2.5 py-1 rounded-md">
+                                      <span>{formatBookingDateBr(mb.date)} • {mb.timeSlot}</span>
+                                      <button
+                                        type="button"
+                                        onClick={() => handleRemoveManualBlock(mb.id)}
+                                        className="text-red-400 hover:text-red-300 cursor-pointer font-bold"
+                                        title="Remover bloqueio"
+                                      >
+                                        ✕
+                                      </button>
+                                    </span>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+                          )}
+
+                          {/* Quick Operational Summary Strip */}
+                          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                            <div className="bg-stone-900/80 border border-white/10 rounded-xl p-3">
+                              <span className="text-[10px] font-mono uppercase text-zinc-500 block">Total</span>
+                              <span className="text-lg font-mono font-bold tabular-nums text-white">{allBookings.length}</span>
+                            </div>
+                            <div className="bg-stone-900/80 border border-emerald-500/20 rounded-xl p-3">
+                              <span className="text-[10px] font-mono uppercase text-emerald-400 block">Reservadas</span>
+                              <span className="text-lg font-mono font-bold tabular-nums text-emerald-300">{reservedCount}</span>
+                            </div>
+                            <div className="bg-stone-900/80 border border-amber-500/20 rounded-xl p-3">
+                              <span className="text-[10px] font-mono uppercase text-amber-400 block">Pendentes</span>
+                              <span className="text-lg font-mono font-bold tabular-nums text-amber-300">{pendingCount}</span>
+                            </div>
+                            <div className="bg-stone-900/80 border border-sky-500/20 rounded-xl p-3">
+                              <span className="text-[10px] font-mono uppercase text-sky-400 block">Sinais Pagos</span>
+                              <span className="text-lg font-mono font-bold tabular-nums text-sky-300">{paidCount}</span>
+                            </div>
+                          </div>
+
+                          {/* Search + Status Filter Bar */}
+                          <div className="flex flex-col md:flex-row gap-3 items-stretch md:items-center justify-between">
+                            <div className="relative flex-1 max-w-md">
+                              <Search size={14} strokeWidth={1.75} aria-hidden="true" className="absolute left-3 top-1/2 -translate-y-1/2 text-zinc-500" />
+                              <input
+                                type="text"
+                                value={bookingSearchQuery}
+                                onChange={(e) => setBookingSearchQuery(e.target.value)}
+                                placeholder="Buscar por cliente, e-mail, data ou #código..."
+                                className="w-full bg-stone-900 border border-white/10 rounded-lg pl-9 pr-3 py-2 text-xs text-white placeholder:text-zinc-500 focus:outline-none focus:border-brand-red"
+                              />
+                            </div>
+
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              {["Todas", "Reservada", "Pendente", "Simulada", "Concluída", "Cancelada"].map((st) => (
+                                <button
+                                  key={st}
+                                  type="button"
+                                  onClick={() => setBookingStatusFilter(st)}
+                                  className={cn(
+                                    "px-2.5 py-1.5 rounded-md text-[11px] font-medium transition-all cursor-pointer",
+                                    bookingStatusFilter === st
+                                      ? "bg-brand-red text-white shadow-sm"
+                                      : "bg-stone-900 text-zinc-400 hover:text-white border border-white/5"
+                                  )}
+                                >
+                                  {st}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+
+                          {/* Bulk Selection & Action Toolbar (Refine Admin Pattern) */}
+                          {visibleBookings.length > 0 && (() => {
+                            const visibleIds = visibleBookings.map((vb) => vb.id);
+                            const allVisibleSelected =
+                              visibleIds.length > 0 && visibleIds.every((id) => selectedBookingIds.includes(id));
+                            return (
+                              <div className="flex flex-wrap items-center justify-between gap-2 bg-stone-900/70 border border-white/10 rounded-xl px-3.5 py-2.5">
+                                <label className="inline-flex items-center gap-2 text-xs text-zinc-300 cursor-pointer select-none">
+                                  <input
+                                    type="checkbox"
+                                    checked={allVisibleSelected}
+                                    onChange={() => {
+                                      if (allVisibleSelected) {
+                                        setSelectedBookingIds((prev) => prev.filter((id) => !visibleIds.includes(id)));
+                                      } else {
+                                        setSelectedBookingIds((prev) => Array.from(new Set([...prev, ...visibleIds])));
+                                      }
+                                    }}
+                                    className="rounded border-white/20 bg-stone-950 accent-brand-red w-3.5 h-3.5 cursor-pointer"
+                                  />
+                                  <span className="font-mono text-[11px] tabular-nums">
+                                    Selecionar visíveis ({visibleBookings.length})
+                                  </span>
+                                </label>
+
+                                {selectedBookingIds.length > 0 && (
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    <span className="text-[11px] font-mono font-semibold text-white tabular-nums bg-white/10 px-2.5 py-1 rounded-md">
+                                      {selectedBookingIds.length} selecionada(s)
+                                    </span>
+                                    <button
+                                      type="button"
+                                      disabled={bulkProcessing}
+                                      onClick={() => handleBulkCancelBookings(selectedBookingIds)}
+                                      className="bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/30 text-[11px] font-medium px-2.5 py-1 rounded-md inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                                    >
+                                      <AlertTriangle size={12} strokeWidth={1.75} aria-hidden="true" />
+                                      <span>Cancelar ({selectedBookingIds.length})</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={bulkProcessing}
+                                      onClick={() => handleBulkDeleteBookings(selectedBookingIds)}
+                                      className="bg-red-600 hover:bg-red-500 text-white text-[11px] font-semibold px-3 py-1 rounded-md inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                                    >
+                                      <Trash2 size={12} strokeWidth={1.75} aria-hidden="true" />
+                                      <span>Excluir ({selectedBookingIds.length})</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setSelectedBookingIds([])}
+                                      className="text-[11px] font-mono text-zinc-400 hover:text-white px-2 py-1 cursor-pointer"
+                                    >
+                                      Limpar
+                                    </button>
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })()}
+
+                          {/* Bookings List */}
+                          {visibleBookings.length === 0 ? (
+                            <div className="text-center py-12 bg-stone-900/60 border border-white/5 rounded-xl">
+                              <Calendar size={28} className="mx-auto text-zinc-600 mb-2" />
+                              <p className="text-zinc-400 text-xs">Nenhum agendamento encontrado para este filtro.</p>
+                            </div>
+                          ) : (
+                            <div className="space-y-3">
+                              {visibleBookings.map((b) => {
+                                const dayBadge = getBookingDayBadge(b.date);
+                                const isSelected = selectedBookingIds.includes(b.id);
+                                const isRescheduling = reschedulingId === b.id;
+                                return (
+                                  <div
+                                    key={b.id}
+                                    className={cn(
+                                      "bg-stone-900/90 border p-4 rounded-xl transition-colors space-y-3",
+                                      isSelected
+                                        ? "border-brand-red/60 bg-brand-red/[0.04] ring-1 ring-brand-red/20"
+                                        : "border-white/10 hover:border-white/20"
+                                    )}
+                                  >
+                                    <div className="flex flex-col md:flex-row justify-between items-start gap-4">
+                                      {/* Left: Selection Checkbox + Prominent Date & Client Info */}
+                                      <div className="flex items-start gap-3 min-w-0">
+                                        <input
+                                          type="checkbox"
+                                          checked={isSelected}
+                                          onChange={() => toggleSelectBooking(b.id)}
+                                          aria-label={`Selecionar reserva #${b.id} de ${b.clientName}`}
+                                          className="mt-2.5 rounded border-white/20 bg-stone-950 accent-brand-red w-4 h-4 shrink-0 cursor-pointer"
+                                        />
+                                        <div className="bg-stone-950 border border-white/10 rounded-lg px-3 py-2 text-center shrink-0 min-w-[96px]">
+                                          <span className="text-[10px] font-mono uppercase text-zinc-500 block">Data</span>
+                                          <span className="text-xs font-mono font-bold tabular-nums text-white block mt-0.5">
+                                            {formatBookingDateBr(b.date)}
+                                          </span>
+                                          <span className="text-[10px] font-mono tabular-nums text-brand-red block mt-0.5">
+                                            {b.timeSlot || "-"}
+                                          </span>
+                                        </div>
+
+                                        <div className="min-w-0">
+                                          <div className="flex items-center gap-2 flex-wrap">
+                                            <span className="font-mono text-[10px] tabular-nums bg-white/5 text-zinc-300 px-2 py-0.5 rounded font-semibold">
+                                              #{b.id}
+                                            </span>
+                                            {dayBadge && (
+                                              <span className={cn("font-mono text-[9px] px-2 py-0.5 rounded border font-bold uppercase", dayBadge.className)}>
+                                                {dayBadge.label}
+                                              </span>
+                                            )}
+                                            <span
+                                              className={cn(
+                                                "font-mono text-[10px] px-2 py-0.5 rounded font-semibold",
+                                                b.depositPaid
+                                                  ? "bg-emerald-500/15 text-emerald-300"
+                                                  : "bg-amber-500/15 text-amber-300"
+                                              )}
+                                            >
+                                              {b.depositPaid ? "Sinal Pago" : "Sinal Pendente"}
+                                            </span>
+                                          </div>
+                                          <h6 className="font-semibold text-sm text-white mt-1.5 truncate">
+                                            {b.clientName}
+                                          </h6>
+                                          <p className="text-zinc-400 text-xs truncate">
+                                            {b.clientEmail} {b.clientPhone ? `• ${b.clientPhone}` : ""}
+                                          </p>
+                                          <p className="text-zinc-500 text-[11px] font-mono tabular-nums mt-0.5">
+                                            {b.spaceName} • {b.durationHours}h
+                                          </p>
+                                        </div>
+                                      </div>
+
+                                      {/* Right: Price + High-Visibility Actions */}
+                                      <div className="flex flex-row md:flex-col items-center md:items-end justify-between w-full md:w-auto gap-2 shrink-0">
+                                        <div className="text-left md:text-right">
+                                          <span className="text-[10px] font-mono text-zinc-500 uppercase block">Total</span>
+                                          <span className="font-mono text-base font-bold tabular-nums text-white">
+                                            R$ {(b.totalPrice || 0).toFixed(2).replace(".", ",")}
+                                          </span>
+                                        </div>
+
+                                        <div className="flex items-center gap-2 flex-wrap justify-end">
+                                          <button
+                                            type="button"
+                                            onClick={() => { setContractBooking(b); setIsContractOpen(true); }}
+                                            className="bg-stone-800 hover:bg-stone-700 text-zinc-200 border border-white/10 text-[11px] font-medium px-3 py-1.5 rounded-lg flex items-center gap-1.5 cursor-pointer transition-colors"
+                                            title="Baixar Contrato Oficial em PDF"
+                                          >
+                                            <Download size={13} strokeWidth={1.75} aria-hidden="true" className="text-emerald-400 shrink-0" />
+                                            <span>Contrato</span>
+                                          </button>
+
+                                          <a
+                                            href={buildGoogleCalendarUrl(b)}
+                                            target="_blank"
+                                            rel="noopener noreferrer"
+                                            className="bg-sky-500/15 hover:bg-sky-500/25 text-sky-300 border border-sky-500/30 text-[11px] font-medium px-3 py-1.5 rounded-lg flex items-center gap-1.5 transition-colors"
+                                            title="Adicionar esta locação ao Google Agenda"
+                                          >
+                                            <Calendar size={13} strokeWidth={1.75} aria-hidden="true" className="shrink-0" />
+                                            <span>Agenda</span>
+                                          </a>
+
+                                          <button
+                                            type="button"
+                                            onClick={() => handleStartReschedule(b)}
+                                            className={cn(
+                                              "text-[11px] font-medium px-3 py-1.5 rounded-lg flex items-center gap-1.5 cursor-pointer transition-colors border",
+                                              isRescheduling
+                                                ? "bg-white/15 text-white border-white/30"
+                                                : "bg-stone-800 hover:bg-stone-700 text-zinc-200 border-white/10"
+                                            )}
+                                            title="Remarcar data e horário desta locação"
+                                          >
+                                            <Clock size={13} strokeWidth={1.75} aria-hidden="true" className="text-amber-400 shrink-0" />
+                                            <span>Remarcar</span>
+                                          </button>
+
+                                          <button
+                                            type="button"
+                                            onClick={() => handleCancelBooking(b.id, b.clientName)}
+                                            className="bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/30 text-[11px] font-medium px-3 py-1.5 rounded-lg flex items-center gap-1.5 cursor-pointer transition-colors"
+                                            title="Alterar status para Cancelada"
+                                          >
+                                            <AlertTriangle size={13} strokeWidth={1.75} aria-hidden="true" className="shrink-0" />
+                                            <span>Cancelar</span>
+                                          </button>
+
+                                          <button
+                                            type="button"
+                                            onClick={() => handleDeleteBooking(b.id, b.clientName)}
+                                            className="bg-red-600 hover:bg-red-500 text-white text-[11px] font-semibold px-3.5 py-1.5 rounded-lg flex items-center gap-1.5 cursor-pointer transition-colors shadow-sm"
+                                            title="Excluir permanentemente este agendamento"
+                                          >
+                                            <Trash2 size={13} strokeWidth={1.75} aria-hidden="true" className="shrink-0" />
+                                            <span>Excluir</span>
+                                          </button>
+                                        </div>
+                                      </div>
+                                    </div>
+
+                                    {/* Inline Quick Reschedule Form */}
+                                    {isRescheduling && (() => {
+                                      const policy = evaluateReschedulePolicy(b.date, b.timeSlot, rescheduleDate);
+                                      return (
+                                        <div className="bg-stone-950/90 border border-amber-500/30 rounded-lg p-3 space-y-2.5">
+                                          <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] font-mono">
+                                            <span className="text-zinc-400">
+                                              Regra contratual: mínimo <strong className="text-white">48h</strong> antes · nova data em até <strong className="text-white">30 dias</strong>
+                                            </span>
+                                            {policy.violates48h && (
+                                              <span className="px-2 py-0.5 rounded bg-red-500/15 border border-red-500/40 text-red-300 font-semibold">
+                                                ⚠️ Menos de 48h (perda do sinal)
+                                              </span>
+                                            )}
+                                            {policy.violates30d && (
+                                              <span className="px-2 py-0.5 rounded bg-amber-500/15 border border-amber-500/40 text-amber-300 font-semibold">
+                                                ⚠️ Fora da janela de 30 dias
+                                              </span>
+                                            )}
+                                          </div>
+                                          <div className="flex flex-col sm:flex-row sm:items-end gap-2.5">
+                                            <div className="flex-1">
+                                              <label className="text-[10px] font-mono uppercase text-zinc-400 block mb-1">
+                                                Nova Data (até 30 dias)
+                                              </label>
+                                              <input
+                                                type="date"
+                                                value={rescheduleDate}
+                                                onChange={(e) => setRescheduleDate(e.target.value)}
+                                                className="w-full bg-stone-900 border border-white/15 rounded-md px-2.5 py-1.5 text-xs font-mono text-white focus:outline-none focus:border-amber-400"
+                                              />
+                                            </div>
+                                            <div className="flex-1">
+                                              <label className="text-[10px] font-mono uppercase text-zinc-400 block mb-1">
+                                                Novo Horário / Turno
+                                              </label>
+                                              <input
+                                                type="text"
+                                                value={rescheduleSlot}
+                                                onChange={(e) => setRescheduleSlot(e.target.value)}
+                                                placeholder="Ex: 14:00 às 18:00"
+                                                className="w-full bg-stone-900 border border-white/15 rounded-md px-2.5 py-1.5 text-xs font-mono text-white focus:outline-none focus:border-amber-400"
+                                              />
+                                            </div>
+                                            <div className="flex items-center gap-2 shrink-0">
+                                              <button
+                                                type="button"
+                                                disabled={rescheduleSaving}
+                                                onClick={() => handleSaveReschedule(b)}
+                                                className="bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold px-3.5 py-1.5 rounded-md inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                                              >
+                                                <Check size={13} strokeWidth={1.75} aria-hidden="true" />
+                                                <span>{rescheduleSaving ? "Salvando..." : "Salvar Data"}</span>
+                                              </button>
+                                              <button
+                                                type="button"
+                                                onClick={() => setReschedulingId(null)}
+                                                className="bg-stone-800 hover:bg-stone-700 text-zinc-300 text-xs px-3 py-1.5 rounded-md cursor-pointer"
+                                              >
+                                                Fechar
+                                              </button>
+                                            </div>
+                                          </div>
+                                        </div>
+                                      );
+                                    })()}
+
+                                    {/* Status Quick-Switch Footer */}
+                                    <div className="border-t border-white/5 pt-2.5 flex items-center gap-1.5 flex-wrap">
+                                      <span className="text-[10px] font-mono text-zinc-500 uppercase mr-1">Status:</span>
                                       {["Simulada", "Pendente", "Reservada", "Concluída", "Cancelada"].map((st) => (
                                         <button
                                           key={st}
+                                          type="button"
                                           onClick={async () => {
-                                            await updateDoc(doc(db, "bookings", b.id), cleanFirestoreData({ status: st }));
+                                            await updateDoc(
+                                              doc(db, "bookings", b.id),
+                                              cleanFirestoreData({ status: st, updatedAt: new Date().toISOString() })
+                                            );
+                                            const slotStatus = st === "Concluída" ? "Reservada" : st;
+                                            await updateDoc(doc(db, "booked_slots", b.id), { status: slotStatus }).catch(() => {});
+                                            showPanelToast(`Status da reserva #${b.id} atualizado para ${st}.`, "info");
                                           }}
                                           className={cn(
-                                            "text-[9px] font-mono px-2 py-0.5 rounded cursor-pointer transition-all",
-                                            b.status === st ? "bg-brand-red text-white font-bold" : "bg-stone-950 text-zinc-400 hover:text-white"
+                                            "text-[10px] font-mono px-2.5 py-1 rounded-md cursor-pointer transition-all",
+                                            b.status === st
+                                              ? "bg-brand-red text-white font-bold"
+                                              : "bg-stone-950 text-zinc-400 hover:text-white border border-white/5"
                                           )}
                                         >
                                           {st}
                                         </button>
                                       ))}
                                     </div>
-
-                                    <div className="flex items-center gap-2 flex-wrap">
-                                      <button
-                                        onClick={() => { setContractBooking(b); setIsContractOpen(true); }}
-                                        className="bg-emerald-950 hover:bg-emerald-900 text-emerald-400 border border-emerald-500/30 text-[10px] font-mono uppercase px-2.5 py-1 rounded flex items-center gap-1.5 cursor-pointer font-bold transition-all"
-                                        title="Baixar Contrato Oficial em PDF"
-                                      >
-                                        <Download size={12} className="text-emerald-400" /> Contrato PDF
-                                      </button>
-
-                                      <button
-                                        onClick={() => handleCancelBooking(b.id, b.clientName)}
-                                        className="bg-amber-950 hover:bg-amber-900 text-amber-400 border border-amber-500/30 text-[10px] font-mono uppercase px-2.5 py-1 rounded flex items-center gap-1.5 cursor-pointer font-bold transition-all"
-                                        title="Cancelar esta locação"
-                                      >
-                                        <AlertTriangle size={12} className="text-amber-400" /> Cancelar
-                                      </button>
-
-                                      <button
-                                        onClick={() => handleDeleteBooking(b.id, b.clientName)}
-                                        className="bg-red-950 hover:bg-red-900 text-red-400 border border-red-500/30 text-[10px] font-mono uppercase px-2.5 py-1 rounded flex items-center gap-1.5 cursor-pointer font-bold transition-all"
-                                        title="Excluir permanentemente esta locação"
-                                      >
-                                        <Trash2 size={12} className="text-red-400" /> Excluir
-                                      </button>
-                                    </div>
                                   </div>
-                                </div>
-                              ))}
+                                );
+                              })}
                             </div>
-                          </div>
-                        )}
-                      </div>
-                    )}
+                          )}
+                        </div>
+                      );
+                    })()}
 
                     {/* ADMIN: USER MANAGEMENT & PHOTOGRAPHER FREQUENCY */}
                     {activeTab === "admin-users" && (
@@ -4473,37 +6675,49 @@ export default function CustomerPanel({ isOpen, onClose, initialBookingToPay, on
                     Abrir Checkout PIX/Cartão (@daluz_jef)
                   </a>
 
-                  <button
-                    onClick={async () => {
-                      try {
-                        await updateDoc(doc(db, "bookings", bookingToPay.id), {
-                          depositPaid: true,
-                          paymentMethod: "infinitepay",
-                          depositPaidAt: new Date().toISOString()
-                        });
-
-                        await fetch("/api/send-booking-email", {
-                          method: "POST",
-                          headers: { "Content-Type": "application/json" },
-                          body: JSON.stringify({
-                            ...bookingToPay,
+                  {role === "admin" ? (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        try {
+                          const idToken = await auth.currentUser?.getIdToken().catch(() => undefined);
+                          await updateDoc(doc(db, "bookings", bookingToPay.id), {
                             depositPaid: true,
+                            status: "Reservada",
+                            paymentMethod: "infinitepay",
                             depositPaidAt: new Date().toISOString()
-                          })
-                        });
+                          });
 
-                        alert("✅ Sinal confirmado com sucesso! E-mail de confirmação enviado.");
-                        setBookingToPay(null);
-                        if (onPaymentSuccess) onPaymentSuccess();
-                      } catch (err: any) {
-                        alert("Erro ao atualizar pagamento: " + err.message);
-                      }
-                    }}
-                    className="w-full bg-stone-800 hover:bg-stone-700 border border-emerald-500/30 text-emerald-300 font-mono text-xs uppercase tracking-widest py-3 rounded font-bold transition-all flex items-center justify-center gap-2 cursor-pointer"
-                  >
-                    <CheckCircle2 size={16} />
-                    Confirmar Pagamento no Sistema
-                  </button>
+                          await fetch("/api/send-booking-email", {
+                            method: "POST",
+                            headers: {
+                              "Content-Type": "application/json",
+                              ...(idToken ? { Authorization: `Bearer ${idToken}` } : {})
+                            },
+                            body: JSON.stringify({
+                              ...bookingToPay,
+                              depositPaid: true,
+                              depositPaidAt: new Date().toISOString()
+                            })
+                          });
+
+                          alert("✅ Sinal confirmado pelo administrador! E-mail de confirmação enviado.");
+                          setBookingToPay(null);
+                          if (onPaymentSuccess) onPaymentSuccess();
+                        } catch (err: any) {
+                          alert("Erro ao atualizar pagamento: " + err.message);
+                        }
+                      }}
+                      className="w-full bg-stone-800 hover:bg-stone-700 border border-emerald-500/30 text-emerald-300 font-mono text-xs uppercase tracking-widest py-3 rounded font-bold transition-all flex items-center justify-center gap-2 cursor-pointer"
+                    >
+                      <CheckCircle2 size={16} />
+                      [Admin] Confirmar Pagamento Manualmente
+                    </button>
+                  ) : (
+                    <div className="p-3 rounded bg-emerald-950/30 border border-emerald-500/20 text-[11px] text-emerald-300 text-center">
+                      Após concluir o pagamento no InfinitePay, a confirmação é processada automaticamente pelo sistema. Em caso de dúvida, envie o comprovante no WhatsApp (11) 96195-9349.
+                    </div>
+                  )}
                 </div>
 
                 <p className="text-[10px] text-zinc-500 font-mono text-center">

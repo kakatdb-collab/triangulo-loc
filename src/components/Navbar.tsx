@@ -4,11 +4,15 @@
  */
 
 import { useState, useEffect } from "react";
-import { Camera, Calendar, Layers, Menu, X, User, Download } from "lucide-react";
+import { Camera, Calendar, Layers, Menu, X, User, Download, Sun, Moon } from "lucide-react";
 import { auth, onAuthStateChanged, doc, getDoc, db } from "../lib/firebase";
 import { promptPwaInstall } from "../lib/pwa";
+import { useBrandingSettings, FALLBACK_LOGO_URL } from "../lib/branding";
+import { useSiteTheme } from "../lib/theme";
 
 export default function Navbar() {
+  const branding = useBrandingSettings();
+  const { theme, toggleTheme } = useSiteTheme();
   const [isScrolled, setIsScrolled] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [activeSection, setActiveSection] = useState("hero");
@@ -27,44 +31,26 @@ export default function Navbar() {
   };
 
   useEffect(() => {
-    const checkLocalSession = () => {
-      const stored = localStorage.getItem("triangulo_admin_session");
-      if (stored) {
-        try {
-          const parsed = JSON.parse(stored);
-          if (parsed.email && parsed.role === "admin") {
-            setLoggedInUser({ email: parsed.email, name: parsed.name || "Administrador Triângulo", role: "admin" });
-            return true;
-          }
-        } catch (e) {}
-      }
-      return false;
-    };
-
-    checkLocalSession();
-
     const unsub = onAuthStateChanged(auth, async (user) => {
       if (user) {
-        const docRef = doc(db, "users", user.uid);
-        const snap = await getDoc(docRef);
-        if (snap.exists()) {
-          setLoggedInUser({ ...user, ...snap.data() });
-        } else {
+        try {
+          const docRef = doc(db, "users", user.uid);
+          const snap = await getDoc(docRef);
+          if (snap.exists()) {
+            setLoggedInUser({ ...user, ...snap.data() });
+          } else {
+            setLoggedInUser(user);
+          }
+        } catch {
           setLoggedInUser(user);
         }
       } else {
-        if (!checkLocalSession()) {
-          setLoggedInUser(null);
-        }
+        setLoggedInUser(null);
       }
     });
 
-    const handleStorage = () => checkLocalSession();
-    window.addEventListener("storage", handleStorage);
-
     return () => {
       unsub();
-      window.removeEventListener("storage", handleStorage);
     };
   }, []);
 
@@ -89,7 +75,7 @@ export default function Navbar() {
       }
     };
 
-    window.addEventListener("scroll", handleScroll);
+    window.addEventListener("scroll", handleScroll, { passive: true });
     return () => window.removeEventListener("scroll", handleScroll);
   }, []);
 
@@ -107,39 +93,45 @@ export default function Navbar() {
     <nav
       className={`fixed top-0 left-0 w-full z-50 transition-all duration-300 ${
         isScrolled
-          ? "bg-stone-900/90 backdrop-blur-md border-b border-white/5 py-4 shadow-lg shadow-black/20"
+          ? "nav-scrolled bg-stone-900/90 backdrop-blur-md border-b border-white/5 py-4 shadow-lg shadow-black/20"
           : "bg-gradient-to-b from-black/80 to-transparent py-6"
       }`}
     >
-      <div className="max-w-7xl mx-auto px-6 flex items-center justify-between">
+      <div className="max-w-7xl mx-auto px-4 lg:px-6 flex items-center justify-between gap-4">
         {/* Logo */}
-        <a href="#hero" className="flex items-center gap-3 group">
+        <a href="#hero" className="flex items-center gap-2.5 group shrink-0">
           <img
-            src="https://i.postimg.cc/bvrMr15X/logo-triangulo-fotoclube-negativo-PNG.png"
-            alt="Logo Triângulo"
+            src={branding.logoUrl}
+            alt="Logo Triângulo Estúdio"
             referrerPolicy="no-referrer"
-            className="h-9 w-auto object-contain transition-transform duration-300 group-hover:scale-105"
+            onError={(e) => {
+              const img = e.currentTarget;
+              if (!img.src.endsWith(FALLBACK_LOGO_URL)) {
+                img.src = FALLBACK_LOGO_URL;
+              }
+            }}
+            className="h-8 lg:h-9 w-auto object-contain transition-transform duration-300 group-hover:scale-105 shrink-0"
           />
-          <div className="flex flex-col">
-            <span className="font-display text-white tracking-[0.2em] font-bold text-lg leading-none">
+          <div className="flex flex-col shrink-0">
+            <span className="nav-brand-title font-display text-white tracking-[0.18em] font-bold text-base lg:text-lg leading-none whitespace-nowrap">
               TRIÂNGULO
             </span>
-            <span className="font-mono text-[9px] text-zinc-400 tracking-[0.15em] font-medium uppercase mt-1">
+            <span className="font-mono text-[9px] text-zinc-400 tracking-[0.14em] font-medium uppercase mt-1 whitespace-nowrap">
               Estúdio Fotoclub
             </span>
           </div>
         </a>
 
         {/* Desktop Menu */}
-        <div className="hidden md:flex items-center gap-8">
-          <ul className="flex items-center gap-6">
+        <div className="hidden lg:flex items-center gap-3 xl:gap-5 min-w-0">
+          <ul className="flex items-center gap-3 xl:gap-5">
             {menuItems.map((item) => (
-              <li key={item.id}>
+              <li key={item.id} className="shrink-0">
                 <a
                   href={item.href}
                   target={item.external ? "_blank" : undefined}
                   rel={item.external ? "noopener noreferrer" : undefined}
-                  className={`relative text-xs font-mono uppercase tracking-widest transition-colors py-2 ${
+                  className={`nav-link-item relative text-[11px] xl:text-xs font-mono uppercase tracking-wider transition-colors py-2 whitespace-nowrap ${
                     activeSection === item.id
                       ? "text-brand-red"
                       : "text-zinc-300 hover:text-white"
@@ -156,8 +148,9 @@ export default function Navbar() {
 
           {canInstallPwa && (
             <button
+              type="button"
               onClick={handleInstallClick}
-              className="flex items-center gap-1.5 bg-emerald-950 hover:bg-emerald-900 text-emerald-400 border border-emerald-500/30 font-mono text-xs uppercase tracking-widest px-3 py-2.5 rounded-sm transition-all duration-300 active:scale-95 cursor-pointer"
+              className="flex items-center gap-1.5 bg-emerald-950 hover:bg-emerald-900 text-emerald-400 border border-emerald-500/30 font-mono text-[11px] xl:text-xs uppercase tracking-wider px-3 py-2 rounded-sm transition-all duration-300 active:scale-95 cursor-pointer whitespace-nowrap shrink-0"
               title="Instalar App Triângulo"
             >
               <Download size={14} className="animate-bounce" />
@@ -165,35 +158,59 @@ export default function Navbar() {
             </button>
           )}
 
+          <button
+            type="button"
+            onClick={toggleTheme}
+            aria-label={theme === "dark" ? "Ativar tema claro" : "Ativar tema escuro"}
+            title={theme === "dark" ? "Mudar para tema claro" : "Mudar para tema escuro"}
+            className="nav-action-outline flex items-center justify-center w-9 h-9 rounded-sm border border-white/10 hover:border-brand-red text-zinc-200 hover:text-brand-red transition-all duration-300 cursor-pointer shrink-0 active:scale-95"
+          >
+            {theme === "dark" ? <Sun size={15} aria-hidden="true" /> : <Moon size={15} aria-hidden="true" />}
+          </button>
+
           <a
             href="#reservar"
-            className="flex items-center gap-2 bg-brand-red hover:bg-red-700 text-white font-mono text-xs uppercase tracking-widest px-5 py-2.5 rounded-sm transition-all duration-300 shadow-md shadow-brand-red/20 active:scale-95"
+            className="btn-shimmer flex items-center gap-1.5 bg-brand-red hover:bg-red-700 text-white font-mono text-[11px] xl:text-xs uppercase tracking-wider px-3.5 xl:px-4 py-2 rounded-sm transition-all duration-300 shadow-md shadow-brand-red/20 active:scale-95 whitespace-nowrap shrink-0"
           >
-            <Calendar size={14} className="animate-pulse" />
+            <Calendar size={14} className="animate-pulse" aria-hidden="true" />
             Agendar
           </a>
 
           <button
+            type="button"
             onClick={() => window.dispatchEvent(new CustomEvent("open-customer-panel"))}
-            className="flex items-center gap-2 border border-white/10 hover:border-brand-red text-white hover:bg-brand-red/10 font-mono text-xs uppercase tracking-widest px-4 py-2.5 rounded-sm transition-all duration-300 active:scale-95 cursor-pointer"
+            className="nav-action-outline flex items-center gap-1.5 border border-white/10 hover:border-brand-red text-white hover:bg-brand-red/10 font-mono text-[11px] xl:text-xs uppercase tracking-wider px-3 xl:px-4 py-2 rounded-sm transition-all duration-300 active:scale-95 cursor-pointer whitespace-nowrap shrink-0 max-w-[200px]"
           >
-            <User size={14} />
-            {loggedInUser ? (loggedInUser.name || "Painel") : "Login / Painel"}
+            <User size={14} className="shrink-0" />
+            <span className="truncate">{loggedInUser ? (loggedInUser.name || "Painel") : "Login / Painel"}</span>
           </button>
         </div>
 
-        {/* Mobile menu toggle */}
-        <button
-          onClick={() => setMobileMenuOpen(!mobileMenuOpen)}
-          className="md:hidden text-white hover:text-brand-red transition-colors focus:outline-none"
-        >
-          {mobileMenuOpen ? <X size={24} /> : <Menu size={24} />}
-        </button>
+        {/* Mobile Controls (Theme Toggle + Menu) */}
+        <div className="flex lg:hidden items-center gap-2">
+          <button
+            type="button"
+            onClick={toggleTheme}
+            aria-label={theme === "dark" ? "Ativar tema claro" : "Ativar tema escuro"}
+            className="nav-action-outline text-white hover:text-brand-red border border-white/15 rounded p-1.5 transition-colors cursor-pointer"
+          >
+            {theme === "dark" ? <Sun size={18} aria-hidden="true" /> : <Moon size={18} aria-hidden="true" />}
+          </button>
+          <button
+            type="button"
+            onClick={() => setMobileMenuOpen(!mobileMenuOpen)}
+            aria-label={mobileMenuOpen ? "Fechar menu de navegação" : "Abrir menu de navegação"}
+            aria-expanded={mobileMenuOpen}
+            className="nav-brand-title text-white hover:text-brand-red transition-colors focus:outline-none p-1 cursor-pointer"
+          >
+            {mobileMenuOpen ? <X size={24} /> : <Menu size={24} />}
+          </button>
+        </div>
       </div>
 
       {/* Mobile Menu Dropdown */}
       {mobileMenuOpen && (
-        <div className="md:hidden absolute top-full left-0 w-full bg-stone-900 border-b border-white/5 shadow-2xl py-6 animate-fade-in">
+        <div className="lg:hidden absolute top-full left-0 w-full bg-stone-900 border-b border-white/5 shadow-2xl py-6 animate-fade-in">
           <ul className="flex flex-col gap-4 px-6 mb-6">
             {menuItems.map((item) => (
               <li key={item.id}>

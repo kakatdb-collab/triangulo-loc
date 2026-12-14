@@ -11,8 +11,9 @@ import { createServer as createViteServer } from "vite";
 import dotenv from "dotenv";
 import rateLimit from "express-rate-limit";
 import { jsPDF } from "jspdf";
+import sharp from "sharp";
 import { initializeApp as initFirebaseApp, getApps as getFirebaseApps } from "firebase/app";
-import { getFirestore as getFirebaseDb, doc, updateDoc, getDoc, setDoc } from "firebase/firestore";
+import { getFirestore as getFirebaseDb, doc, updateDoc, getDoc, setDoc, collection, query, where, getDocs } from "firebase/firestore";
 
 dotenv.config();
 
@@ -35,7 +36,97 @@ function getServerDb() {
 }
 
 const app = express();
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
+
+app.set("trust proxy", 1);
+
+const ADMIN_EMAILS = new Set([
+  "contato@triangulofotoclub.com.br",
+  "kakatdb@gmail.com",
+]);
+
+function getAdminNotificationRecipients(): string[] {
+  const recipients = new Set<string>([
+    "contato@triangulofotoclub.com.br",
+    "kakatdb@gmail.com",
+  ]);
+  const envAdmin = process.env.ADMIN_EMAIL || "";
+  envAdmin.split(",").forEach((entry) => {
+    const clean = entry.trim().toLowerCase();
+    if (clean && clean.includes("@")) recipients.add(clean);
+  });
+  const smtpUser = (process.env.SMTP_USER || "").trim().toLowerCase();
+  if (smtpUser && smtpUser.includes("@")) recipients.add(smtpUser);
+  return Array.from(recipients);
+}
+
+function escapeHtml(value: unknown): string {
+  return String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+async function verifyFirebaseIdToken(idToken: string): Promise<{ uid: string; email: string } | null> {
+  const apiKey = firebaseConfig?.apiKey || process.env.FIREBASE_API_KEY;
+  if (!idToken || !apiKey) return null;
+  try {
+    const resp = await fetch(
+      `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(apiKey)}`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ idToken }),
+      }
+    );
+    if (!resp.ok) return null;
+    const data: any = await resp.json();
+    const user = data?.users?.[0];
+    if (!user?.localId) return null;
+    return { uid: user.localId, email: String(user.email || "").toLowerCase().trim() };
+  } catch {
+    return null;
+  }
+}
+
+async function requireAuth(req: express.Request, res: express.Response, next: express.NextFunction) {
+  const authHeader = req.headers.authorization || "";
+  const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+  if (!token) {
+    return res.status(401).json({ error: "Autenticação obrigatória." });
+  }
+  const verified = await verifyFirebaseIdToken(token);
+  if (!verified) {
+    return res.status(401).json({ error: "Token de autenticação inválido ou expirado." });
+  }
+  (req as any).authUser = verified;
+  next();
+}
+
+async function requireAdminAuth(req: express.Request, res: express.Response, next: express.NextFunction) {
+  const authHeader = req.headers.authorization || "";
+  const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+  if (!token) {
+    return res.status(401).json({ error: "Acesso administrativo requer autenticação." });
+  }
+  const verified = await verifyFirebaseIdToken(token);
+  if (!verified || !ADMIN_EMAILS.has(verified.email)) {
+    return res.status(403).json({ error: "Acesso restrito a administradores." });
+  }
+  (req as any).authUser = verified;
+  next();
+}
+
+// Security headers middleware
+app.use((req, res, next) => {
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("X-Frame-Options", "SAMEORIGIN");
+  res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
+  res.setHeader("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
+  next();
+});
 
 // Rate limiting middleware to prevent brute force attacks and request flooding
 // Key generator uses IP address and authenticated user UID (if provided in authorization header)
@@ -114,7 +205,7 @@ function getSMTPTransporter() {
       pass,
     },
     tls: {
-      rejectUnauthorized: false, // Helps with some Hostinger TLS configurations
+      rejectUnauthorized: process.env.SMTP_ALLOW_SELF_SIGNED !== "true",
     }
   });
 }
@@ -221,16 +312,17 @@ function generateServerBookingContractPDF(bookingData: any): Buffer {
     const clausesText = [
       "CLAUSULA 1a - OBJETO: Locacao temporaria do espaco fisico do Estudio Triangulo para realizacao de producao fotografica ou audiovisual de natureza licita.",
       "CLAUSULA 2a - NATUREZA JURIDICA: A presente contratacao possui natureza exclusiva de locacao de espaco, inexistindo qualquer vinculo empregaticio ou sociedade.",
-      "CLAUSULA 3a - PRAZO E HORARIOS: A locacao vigorara estritamente pelo periodo agendado. Excedentes serao cobrados por hora adicional.",
+      "CLAUSULA 3a - PRAZO, HORARIO AGENDADO E PONTUALIDADE: A locacao vigorara estritamente pelo periodo agendado. ATENCAO: O horario da locacao conta rigorosamente a partir do horario agendado; atrasos na chegada nao serao descontados nem compensados ao final do periodo. Excedentes serao cobrados por hora adicional.",
       "CLAUSULA 4a - PRECO E SINAL: O agendamento e garantido mediante o pagamento do sinal fixo de R$ 100,00, sendo o saldo devido no dia do evento.",
       "CLAUSULA 5a - RESPONSABILIDADE: O Locatario responde integralmente por quaisquer danos causados ao espaco, equipamentos ou instalacoes durante o periodo.",
-      "CLAUSULA 6a - CANCELAMENTO: Cancelamentos efetuados com menos de 48h de antecedencia estao sujeitos a retencao do sinal pago.",
+      "CLAUSULA 6a - REMARCACAO (48H / 30 DIAS) E CANCELAMENTO: Remarcacoes exigem antecedencia minima de 48h (abaixo de 48h perde-se o valor pago na reserva) e devem ser realizadas em ate 30 dias. Cancelamentos de data nao restituem o valor da reserva, ficando o valor como saldo/credito valido por 30 dias.",
       "CLAUSULA 7a - FORO: Fica eleito o foro da Comarca de Sao Paulo/SP para dirimir quaisquer duvidas oriundas deste instrumento."
     ];
 
     clausesText.forEach((clause) => {
-      doc.text(clause, 14, y, { maxWidth: 182 });
-      y += 8;
+      const lines = doc.splitTextToSize(clause, 182);
+      doc.text(lines, 14, y);
+      y += lines.length * 3.8 + 2.5;
     });
 
     // Signatures block
@@ -293,7 +385,7 @@ function buildStandardEmail(title: string, badgeText: string, subtitle: string, 
                 Largo do Paissandu, 72 • Conj. 1803 / 801 • Centro Histórico, São Paulo - SP
               </p>
               <p style="margin: 3px 0 0 0; font-size: 10px; color: #71717a; font-family: monospace;">
-                CNPJ: 17.351.213/0001-60 | CPF: 23.068.107/881 • contato@triangulofotoclub.com.br
+                CNPJ: 17.351.213/0001-60 • contato@triangulofotoclub.com.br
               </p>
             </div>
           </td>
@@ -322,7 +414,7 @@ function buildStandardEmail(title: string, badgeText: string, subtitle: string, 
           <td style="padding: 32px 32px 28px 32px; background-color: #09090b; border-top: 1px solid #27272a; text-align: center;">
             <p style="margin: 0 0 6px 0; font-size: 13px; color: #ffffff; font-weight: 800; letter-spacing: 0.15em; text-transform: uppercase;">Estúdio Triângulo Fotoclub</p>
             <p style="margin: 0 0 20px 0; font-size: 11px; color: #a1a1aa; line-height: 1.5;">
-              Infraestrutura Profissional de 120m² • Ciclorama em U • Climatização e Iluminação Completa<br>
+              Infraestrutura Profissional de 90m² em Prédio Histórico • Ciclorama em U • Quarto Cênico, Varanda, Banheiro e Copa<br>
               Largo do Paissandu, 72 - Centro, São Paulo - SP (Próximo aos Metrôs República / São Bento)
             </p>
 
@@ -341,7 +433,7 @@ function buildStandardEmail(title: string, badgeText: string, subtitle: string, 
 
                   <!-- YouTube -->
                   <td align="center" style="padding: 0 8px;">
-                    <a href="https://www.youtube.com/@triangulofotoclub" target="_blank" title="YouTube @triangulofotoclub" style="display: block; width: 44px; height: 44px; line-height: 44px; border-radius: 50%; background-color: #FF0000; text-align: center; text-decoration: none; box-shadow: 0 4px 12px rgba(255,0,0,0.35);">
+                    <a href="https://www.youtube.com/@Daluz_jef" target="_blank" title="YouTube @Daluz_jef" style="display: block; width: 44px; height: 44px; line-height: 44px; border-radius: 50%; background-color: #FF0000; text-align: center; text-decoration: none; box-shadow: 0 4px 12px rgba(255,0,0,0.35);">
                       <img src="https://cdn-icons-png.flaticon.com/512/1384/1384060.png" alt="YouTube" style="width: 20px; height: 20px; margin-top: 12px; vertical-align: middle; filter: brightness(0) invert(1);" />
                     </a>
                   </td>
@@ -381,10 +473,284 @@ app.get("/api/health", (req, res) => {
   res.json({ status: "ok", smtp_configured: !!process.env.SMTP_USER });
 });
 
-// Admin Backup & Daily Export API Endpoints
-app.get("/api/admin/trigger-backup", strictApiLimiter, async (req, res) => {
+// Helper: Send Reward Coupon Emails (Client + All Admins)
+async function sendPromotionRewardEmails(params: {
+  userEmail: string;
+  userName: string;
+  couponCode: string;
+  source: "referral" | "loyalty_10h";
+  friendEmail?: string;
+  milestoneHours?: number;
+}) {
+  const transporter = getSMTPTransporter();
+  const adminRecipients = getAdminNotificationRecipients();
+  const safeName = escapeHtml(params.userName || "Cliente");
+  const safeEmail = escapeHtml(params.userEmail);
+  const safeCode = escapeHtml(params.couponCode);
+  const safeFriend = escapeHtml(params.friendEmail || "");
+  const isReferral = params.source === "referral";
+
+  const reasonText = isReferral
+    ? `Seu amigo (${safeFriend}) realizou a primeira reserva no Triângulo Estúdio!`
+    : `Você atingiu ${params.milestoneHours || 10} horas acumuladas de locação no Triângulo Estúdio!`;
+
+  const clientBodyHtml = `
+    <p style="margin-top: 0;">Parabéns, <strong style="color: #ffffff;">${safeName}</strong>! 🎉</p>
+    <p>${reasonText}</p>
+    <p>Como recompensa, liberamos o seu <strong style="color: #10b981;">cupom exclusivo de 1 HORA GRÁTIS (R$ 100,00 OFF)</strong> para usar na sua próxima locação:</p>
+    <div style="background-color: #18181b; border: 2px dashed #d93838; padding: 20px; border-radius: 8px; text-align: center; margin: 24px 0;">
+      <span style="font-size: 11px; color: #a1a1aa; font-family: monospace; text-transform: uppercase; letter-spacing: 0.2em; display: block;">SEU CUPOM DE 1 HORA GRÁTIS</span>
+      <span style="font-size: 26px; font-weight: 900; color: #ffffff; font-family: monospace; letter-spacing: 0.12em; display: block; margin-top: 6px;">${safeCode}</span>
+      <span style="font-size: 12px; color: #10b981; font-weight: bold; display: block; margin-top: 6px;">Desconto de R$ 100,00 (equivalente a 1h)</span>
+    </div>
+    <p style="font-size: 13px; color: #d4d4d8;">Basta colar este código no campo <strong>"Cupom de Desconto"</strong> do simulador no site ou consultar no seu Painel do Usuário.</p>
+    <div style="text-align: center; margin: 28px 0 10px 0;">
+      <a href="${process.env.APP_URL || "https://trianguloestudio.online"}/#reservar" style="background-color: #d93838; color: #ffffff; text-decoration: none; padding: 13px 26px; font-weight: bold; font-size: 11px; letter-spacing: 0.18em; text-transform: uppercase; border-radius: 4px; font-family: monospace; display: inline-block;">Usar Meu Cupom Agora</a>
+    </div>
+  `;
+
+  const clientHtml = buildStandardEmail(
+    isReferral ? "🎁 Você Ganhou 1h Grátis — Indique e Ganhe!" : "🏆 Você Ganhou 1h Grátis — Fidelidade 10h!",
+    isReferral ? "PROMOÇÃO INDIQUE E GANHE" : "FIDELIDADE 10 HORAS",
+    `Cupom ${safeCode} liberado para sua conta`,
+    clientBodyHtml
+  );
+
+  const adminBodyHtml = `
+    <p style="margin-top: 0;">Um cupom promocional de <strong>1 hora grátis (R$ 100,00 OFF)</strong> foi liberado automaticamente:</p>
+    <table width="100%" style="margin: 20px 0; border-collapse: collapse; background-color: #202022; border-radius: 6px; border: 1px solid #2e2e32;">
+      <tr><td style="padding: 10px 14px; border-bottom: 1px solid #2e2e32; color: #a1a1aa; font-size: 12px;">PROMOÇÃO</td><td style="padding: 10px 14px; border-bottom: 1px solid #2e2e32; color: #ffffff; font-weight: bold;">${isReferral ? "Indique e Ganhe (1h Grátis)" : `Fidelidade ${params.milestoneHours || 10}h (1h Grátis)`}</td></tr>
+      <tr><td style="padding: 10px 14px; border-bottom: 1px solid #2e2e32; color: #a1a1aa; font-size: 12px;">BENEFICIADO</td><td style="padding: 10px 14px; border-bottom: 1px solid #2e2e32; color: #ffffff; font-weight: bold;">${safeName} (${safeEmail})</td></tr>
+      ${isReferral ? `<tr><td style="padding: 10px 14px; border-bottom: 1px solid #2e2e32; color: #a1a1aa; font-size: 12px;">AMIGO INDICADO</td><td style="padding: 10px 14px; border-bottom: 1px solid #2e2e32; color: #10b981; font-weight: bold;">${safeFriend}</td></tr>` : ""}
+      <tr><td style="padding: 10px 14px; color: #a1a1aa; font-size: 12px;">CUPOM GERADO</td><td style="padding: 10px 14px; color: #d93838; font-weight: bold; font-family: monospace; font-size: 16px;">${safeCode} (-R$ 100,00)</td></tr>
+    </table>
+  `;
+
+  const adminHtml = buildStandardEmail(
+    `🎟️ Cupom 1h Grátis Liberado: ${safeCode}`,
+    "NOTIFICAÇÃO DE PROMOÇÃO",
+    `${isReferral ? "Indique e Ganhe" : "Fidelidade 10h"} — ${safeName}`,
+    adminBodyHtml
+  );
+
   try {
-    const { runLogsBackup } = await import("./scripts/export-logs-backup.js");
+    await transporter.sendMail({
+      from: `"Estúdio Triângulo" <${process.env.SMTP_USER || "contato@triangulofotoclub.com.br"}>`,
+      to: params.userEmail,
+      subject: `🎉 Você ganhou 1h GRÁTIS no Triângulo Estúdio! Cupom: ${safeCode}`,
+      html: clientHtml,
+    });
+  } catch (err) {
+    console.error("[PROMOTIONS] Failed to email client reward:", err);
+  }
+
+  try {
+    await transporter.sendMail({
+      from: `"Painel Triângulo" <${process.env.SMTP_USER || "contato@triangulofotoclub.com.br"}>`,
+      to: adminRecipients.join(", "),
+      subject: `🎟️ [ADMIN] Cupom 1h Grátis Liberado (${isReferral ? "Indique & Ganhe" : "Fidelidade 10h"}) — ${safeName}`,
+      html: adminHtml,
+    });
+  } catch (err) {
+    console.error("[PROMOTIONS] Failed to email admin reward:", err);
+  }
+}
+
+// 1. Notify Admin when a user registers a friend referral ("Indique e Ganhe")
+app.post("/api/promotions/notify-referral", requireAuth, strictApiLimiter, async (req, res) => {
+  const authUser = (req as any).authUser as { uid: string; email: string };
+  const { referrerName, friendEmail, friendName } = req.body || {};
+  if (!friendEmail) {
+    return res.status(400).json({ error: "E-mail do amigo é obrigatório." });
+  }
+  const transporter = getSMTPTransporter();
+  const adminRecipients = getAdminNotificationRecipients();
+  const safeRefName = escapeHtml(referrerName || authUser.email);
+  const safeRefEmail = escapeHtml(authUser.email);
+  const safeFriendEmail = escapeHtml(String(friendEmail).trim().toLowerCase());
+  const safeFriendName = escapeHtml(friendName || "Não informado");
+
+  const bodyHtml = `
+    <p style="margin-top: 0;">Um cliente cadastrou uma nova indicação no programa <strong>Indique e Ganhe (1h Grátis)</strong>:</p>
+    <table width="100%" style="margin: 20px 0; border-collapse: collapse; background-color: #202022; border-radius: 6px; border: 1px solid #2e2e32;">
+      <tr><td style="padding: 10px 14px; border-bottom: 1px solid #2e2e32; color: #a1a1aa; font-size: 12px;">QUEM INDICOU</td><td style="padding: 10px 14px; border-bottom: 1px solid #2e2e32; color: #ffffff; font-weight: bold;">${safeRefName} (${safeRefEmail})</td></tr>
+      <tr><td style="padding: 10px 14px; border-bottom: 1px solid #2e2e32; color: #a1a1aa; font-size: 12px;">AMIGO INDICADO</td><td style="padding: 10px 14px; border-bottom: 1px solid #2e2e32; color: #10b981; font-weight: bold;">${safeFriendName} • ${safeFriendEmail}</td></tr>
+      <tr><td style="padding: 10px 14px; color: #a1a1aa; font-size: 12px;">STATUS</td><td style="padding: 10px 14px; color: #f59e0b; font-weight: bold;">Aguardando 1ª reserva do amigo</td></tr>
+    </table>
+    <p style="font-size: 12px; color: #a1a1aa;">Assim que ${safeFriendEmail} fizer a primeira reserva, o cupom de 1h grátis será liberado automaticamente (ou você pode liberar manualmente no Painel Admin → Cupons & Promoções).</p>
+  `;
+
+  try {
+    await transporter.sendMail({
+      from: `"Painel Triângulo" <${process.env.SMTP_USER || "contato@triangulofotoclub.com.br"}>`,
+      to: adminRecipients.join(", "),
+      subject: `🤝 [INDIQUE E GANHE] ${safeRefName} indicou ${safeFriendEmail}`,
+      html: buildStandardEmail("🤝 Nova Indicação Cadastrada", "INDIQUE E GANHE", `${safeRefName} indicou um amigo`, bodyHtml),
+    });
+    return res.json({ success: true });
+  } catch (err: any) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+// 2. Admin manual reward coupon email trigger
+app.post("/api/promotions/reward-email", requireAdminAuth, strictApiLimiter, async (req, res) => {
+  const { userEmail, userName, couponCode, source, friendEmail, milestoneHours } = req.body || {};
+  if (!userEmail || !couponCode) {
+    return res.status(400).json({ error: "Parâmetros obrigatórios ausentes." });
+  }
+  await sendPromotionRewardEmails({
+    userEmail: String(userEmail),
+    userName: String(userName || "Cliente"),
+    couponCode: String(couponCode),
+    source: source === "referral" ? "referral" : "loyalty_10h",
+    friendEmail: friendEmail ? String(friendEmail) : undefined,
+    milestoneHours: milestoneHours ? Number(milestoneHours) : undefined,
+  });
+  return res.json({ success: true });
+});
+
+// 3. Process automatic booking rewards (Referral conversion + 10h Loyalty milestone)
+app.post("/api/promotions/process-booking-rewards", requireAuth, strictApiLimiter, async (req, res) => {
+  const authUser = (req as any).authUser as { uid: string; email: string };
+  const { bookingId, clientName, durationHours } = req.body || {};
+  const db = getServerDb();
+  if (!db) {
+    return res.json({ success: false, rewards: [] });
+  }
+
+  const rewardsIssued: Array<{ source: string; code: string; userEmail: string }> = [];
+  const normalizedClientEmail = authUser.email.toLowerCase().trim();
+
+  const appendGlobalCoupon = async (code: string, label: string) => {
+    try {
+      const couponsRef = doc(db, "site_settings", "coupons");
+      const snap = await getDoc(couponsRef);
+      const currentItems = snap.exists() && Array.isArray(snap.data().items) ? snap.data().items : [];
+      const nextItems = [
+        { code, type: "fixed", value: 100, label, active: true },
+        ...currentItems.filter((c: any) => c.code !== code),
+      ];
+      await setDoc(couponsRef, { items: nextItems, updatedAt: new Date().toISOString() }, { merge: true });
+    } catch (e) {
+      console.warn("[PROMOTIONS] Could not sync site_settings/coupons:", e);
+    }
+  };
+
+  // A) Check pending "Indique e Ganhe" referrals matching this friend's email
+  try {
+    const refQuery = query(
+      collection(db, "referrals"),
+      where("friendEmail", "==", normalizedClientEmail),
+      where("status", "==", "pending")
+    );
+    const refSnap = await getDocs(refQuery);
+    for (const refDoc of refSnap.docs) {
+      const refData = refDoc.data();
+      if (refData.referrerUid === authUser.uid) continue; // block self-referral
+      const code = `INDICA-${Math.random().toString(36).substring(2, 7).toUpperCase()}`;
+      const nowIso = new Date().toISOString();
+
+      await setDoc(doc(db, "reward_coupons", code), {
+        id: code,
+        code,
+        userId: refData.referrerUid,
+        userEmail: refData.referrerEmail,
+        userName: refData.referrerName || "Cliente",
+        source: "referral",
+        value: 100,
+        label: `1h Grátis — Indique e Ganhe (${normalizedClientEmail})`,
+        active: true,
+        used: false,
+        friendEmail: normalizedClientEmail,
+        createdAt: nowIso,
+      });
+
+      await updateDoc(refDoc.ref, {
+        status: "rewarded",
+        rewardCouponCode: code,
+        triggeredByBookingId: bookingId || "",
+        rewardedAt: nowIso,
+      });
+
+      await appendGlobalCoupon(code, `1h Grátis Indicação (${refData.referrerName || refData.referrerEmail})`);
+      await sendPromotionRewardEmails({
+        userEmail: refData.referrerEmail,
+        userName: refData.referrerName || "Cliente",
+        couponCode: code,
+        source: "referral",
+        friendEmail: normalizedClientEmail,
+      });
+
+      rewardsIssued.push({ source: "referral", code, userEmail: refData.referrerEmail });
+    }
+  } catch (err) {
+    console.warn("[PROMOTIONS] Referral check skipped:", err);
+  }
+
+  // B) Check "Fidelidade 10h" milestone for the booking user
+  try {
+    const userBookingsSnap = await getDocs(query(collection(db, "bookings"), where("userId", "==", authUser.uid)));
+    let totalHours = 0;
+    userBookingsSnap.forEach((bDoc) => {
+      const b = bDoc.data();
+      if (b.status !== "Cancelada") {
+        totalHours += Number(b.durationHours) || 0;
+      }
+    });
+    if (totalHours === 0 && durationHours) {
+      totalHours = Number(durationHours) || 0;
+    }
+
+    const earnedCycles = Math.floor(totalHours / 10);
+    if (earnedCycles > 0) {
+      const existingSnap = await getDocs(
+        query(collection(db, "reward_coupons"), where("userId", "==", authUser.uid), where("source", "==", "loyalty_10h"))
+      );
+      const alreadyIssued = existingSnap.size;
+      if (earnedCycles > alreadyIssued) {
+        const milestoneHours = earnedCycles * 10;
+        const code = `FID10H-${Math.random().toString(36).substring(2, 7).toUpperCase()}`;
+        const nowIso = new Date().toISOString();
+
+        await setDoc(doc(db, "reward_coupons", code), {
+          id: code,
+          code,
+          userId: authUser.uid,
+          userEmail: normalizedClientEmail,
+          userName: clientName || normalizedClientEmail,
+          source: "loyalty_10h",
+          value: 100,
+          label: `1h Grátis — Fidelidade ${milestoneHours}h`,
+          active: true,
+          used: false,
+          milestoneHours,
+          createdAt: nowIso,
+        });
+
+        await appendGlobalCoupon(code, `1h Grátis Fidelidade ${milestoneHours}h (${clientName || normalizedClientEmail})`);
+        await sendPromotionRewardEmails({
+          userEmail: normalizedClientEmail,
+          userName: clientName || "Cliente",
+          couponCode: code,
+          source: "loyalty_10h",
+          milestoneHours,
+        });
+
+        rewardsIssued.push({ source: "loyalty_10h", code, userEmail: normalizedClientEmail });
+      }
+    }
+  } catch (err) {
+    console.warn("[PROMOTIONS] Loyalty 10h check skipped:", err);
+  }
+
+  return res.json({ success: true, rewards: rewardsIssued });
+});
+
+// Admin Backup & Daily Export API Endpoints
+app.get("/api/admin/trigger-backup", requireAdminAuth, strictApiLimiter, async (req, res) => {
+  try {
+    const { runLogsBackup } = await import("./scripts/export-logs-backup.ts");
     const result = await runLogsBackup();
     return res.json({
       success: true,
@@ -400,7 +766,7 @@ app.get("/api/admin/trigger-backup", strictApiLimiter, async (req, res) => {
   }
 });
 
-app.get("/api/admin/list-backups", (req, res) => {
+app.get("/api/admin/list-backups", requireAdminAuth, (req, res) => {
   try {
     const backupDir = path.join(process.cwd(), "backups");
     if (!fs.existsSync(backupDir)) {
@@ -426,7 +792,7 @@ app.get("/api/admin/list-backups", (req, res) => {
   }
 });
 
-app.get("/api/admin/download-backup/:filename", (req, res) => {
+app.get("/api/admin/download-backup/:filename", requireAdminAuth, (req, res) => {
   try {
     const filename = req.params.filename;
     // Sanitize filename against directory traversal
@@ -472,61 +838,30 @@ app.get("/sitemap.xml", (req, res) => {
     <changefreq>daily</changefreq>
     <priority>1.0</priority>
     <image:image>
-      <image:loc>https://triangulofotoclub.com.br/locacao/estudio/01-Escritorio.webp</image:loc>
-      <image:title>Estúdio Triângulo Fotoclub - Fundo Infinito e Escritório</image:title>
+      <image:loc>https://trianguloestudio.online/images/gallery/03-fundo-infinito.webp</image:loc>
+      <image:title>Triângulo Estúdio - Estúdio Barato e Completo de 90m² no Centro de São Paulo com Fundo Infinito</image:title>
     </image:image>
-  </url>
-  <url>
-    <loc>https://trianguloestudio.online/#espacos</loc>
-    <lastmod>${today}</lastmod>
-    <changefreq>weekly</changefreq>
-    <priority>0.9</priority>
-  </url>
-  <url>
-    <loc>https://trianguloestudio.online/#agendamento</loc>
-    <lastmod>${today}</lastmod>
-    <changefreq>daily</changefreq>
-    <priority>0.9</priority>
-  </url>
-  <url>
-    <loc>https://trianguloestudio.online/#planos</loc>
-    <lastmod>${today}</lastmod>
-    <changefreq>weekly</changefreq>
-    <priority>0.8</priority>
-  </url>
-  <url>
-    <loc>https://trianguloestudio.online/#portfolio</loc>
-    <lastmod>${today}</lastmod>
-    <changefreq>weekly</changefreq>
-    <priority>0.8</priority>
-  </url>
-  <url>
-    <loc>https://trianguloestudio.online/#equipamentos</loc>
-    <lastmod>${today}</lastmod>
-    <changefreq>weekly</changefreq>
-    <priority>0.7</priority>
-  </url>
-  <url>
-    <loc>https://trianguloestudio.online/#localizacao</loc>
-    <lastmod>${today}</lastmod>
-    <changefreq>monthly</changefreq>
-    <priority>0.7</priority>
-  </url>
-  <url>
-    <loc>https://trianguloestudio.online/#contato</loc>
-    <lastmod>${today}</lastmod>
-    <changefreq>monthly</changefreq>
-    <priority>0.7</priority>
+    <image:image>
+      <image:loc>https://trianguloestudio.online/images/gallery/11-quarto-vintage.webp</image:loc>
+      <image:title>Triângulo Estúdio - Quarto Cênico e Cenários em Prédio Histórico no Largo do Paissandu</image:title>
+    </image:image>
+    <image:image>
+      <image:loc>https://trianguloestudio.online/images/gallery/24-varanda-centro.webp</image:loc>
+      <image:title>Triângulo Estúdio - Varanda com Vista para o Centro de São Paulo</image:title>
+    </image:image>
   </url>
 </urlset>`);
 });
 
 // 1. API endpoint to process welcome email for new user AND notify admin
-app.post("/api/send-welcome-email", strictApiLimiter, async (req, res) => {
+app.post("/api/send-welcome-email", requireAuth, strictApiLimiter, async (req, res) => {
+  const authUser = (req as any).authUser as { uid: string; email: string };
   const { email, name, phone } = req.body;
-  if (!email) {
+  const targetEmail = ADMIN_EMAILS.has(authUser.email) ? String(email || authUser.email) : authUser.email;
+  if (!targetEmail) {
     return res.status(400).json({ error: "E-mail do usuário é obrigatório." });
   }
+  const safeName = escapeHtml(name || "Criativo");
 
   const adminEmail = process.env.ADMIN_EMAIL || process.env.SMTP_USER || "contato@triangulofotoclub.com.br";
 
@@ -535,7 +870,7 @@ app.post("/api/send-welcome-email", strictApiLimiter, async (req, res) => {
     
     // Email 1: To the Client
     const userBodyHtml = `
-      <p style="margin-top: 0;">Olá, <strong style="color: #ffffff;">${name || "Criativo"}</strong>!</p>
+      <p style="margin-top: 0;">Olá, <strong style="color: #ffffff;">${safeName}</strong>!</p>
       <p>Seja muito bem-vindo ao <strong style="color: #ffffff;">Estúdio Triângulo Fotoclub</strong>!</p>
       <p>Seu cadastro foi realizado com sucesso em nosso sistema. Agora você possui acesso exclusivo à sua área de cliente para:</p>
       
@@ -632,26 +967,40 @@ app.post("/api/send-welcome-email", strictApiLimiter, async (req, res) => {
 });
 
 // 2. API endpoint to process booking emails with PDF attached (To Client & Admin)
-app.post("/api/send-booking-email", globalApiLimiter, async (req, res) => {
+app.post("/api/send-booking-email", requireAuth, strictApiLimiter, async (req, res) => {
+  const authUser = (req as any).authUser as { uid: string; email: string };
   const { 
-    clientEmail, 
-    clientName, 
-    clientPhone, 
-    bookingId, 
-    spaceName, 
-    date, 
-    timeSlot, 
-    totalPrice, 
+    clientEmail: rawClientEmail, 
+    clientName: rawClientName, 
+    clientPhone: rawClientPhone, 
+    bookingId: rawBookingId, 
+    spaceName: rawSpaceName, 
+    date: rawDate, 
+    timeSlot: rawTimeSlot, 
+    totalPrice,
+    discountAmount,
+    durationHours,
     pdfBase64,
     depositPaid,
-    status
+    status: rawStatus
   } = req.body;
 
-  if (!clientEmail || !bookingId) {
+  const clientEmail = ADMIN_EMAILS.has(authUser.email) ? String(rawClientEmail || authUser.email) : authUser.email;
+  const clientName = escapeHtml(rawClientName || "Cliente");
+  const clientPhone = escapeHtml(rawClientPhone || "-");
+  const bookingId = escapeHtml(rawBookingId);
+  const spaceName = escapeHtml(rawSpaceName || "Triângulo Estúdio");
+  const date = escapeHtml(rawDate || "-");
+  const timeSlot = escapeHtml(rawTimeSlot || "-");
+  const status = escapeHtml(rawStatus || "Pendente");
+  const numDiscount = Number(discountAmount) || 0;
+  const numHours = Number(durationHours) || 0;
+
+  if (!clientEmail || !rawBookingId) {
     return res.status(400).json({ error: "Parâmetros obrigatórios ausentes." });
   }
 
-  const adminEmail = process.env.ADMIN_EMAIL || process.env.SMTP_USER || "contato@triangulofotoclub.com.br";
+  const adminRecipients = getAdminNotificationRecipients();
 
   try {
     const transporter = getSMTPTransporter();
@@ -702,7 +1051,7 @@ app.post("/api/send-booking-email", globalApiLimiter, async (req, res) => {
         </tr>
         <tr>
           <td style="padding: 12px 16px; border-bottom: 1px solid #2e2e32; color: #a1a1aa; font-size: 12px;">VALOR TOTAL DA LOCAÇÃO</td>
-          <td style="padding: 12px 16px; border-bottom: 1px solid #2e2e32; color: #d93838; font-weight: bold; font-size: 16px;">R$ ${(Number(totalPrice) || 0).toFixed(2)}</td>
+          <td style="padding: 12px 16px; border-bottom: 1px solid #2e2e32; color: #d93838; font-weight: bold; font-size: 16px;">R$ ${(Number(totalPrice) || 0).toFixed(2).replace(".", ",")}${numDiscount > 0 ? ` <span style="color:#10b981;font-size:12px;">(Desc. R$ ${numDiscount.toFixed(2).replace(".", ",")} aplicado)</span>` : ""}</td>
         </tr>
         <tr>
           <td style="padding: 12px 16px; border-bottom: 1px solid #2e2e32; color: #a1a1aa; font-size: 12px;">SINAL DE RESERVA (R$ 100)</td>
@@ -765,7 +1114,7 @@ app.post("/api/send-booking-email", globalApiLimiter, async (req, res) => {
         </tr>
         <tr>
           <td style="padding: 12px 16px; border-bottom: 1px solid #2e2e32; color: #a1a1aa; font-size: 12px;">VALOR TOTAL</td>
-          <td style="padding: 12px 16px; border-bottom: 1px solid #2e2e32; color: #d93838; font-weight: bold; font-size: 16px;">R$ ${(Number(totalPrice) || 0).toFixed(2)}</td>
+          <td style="padding: 12px 16px; border-bottom: 1px solid #2e2e32; color: #d93838; font-weight: bold; font-size: 16px;">R$ ${(Number(totalPrice) || 0).toFixed(2).replace(".", ",")}${numDiscount > 0 ? ` <span style="color:#10b981;font-size:12px;">(${numHours ? `${numHours}h • ` : ""}Desc. R$ ${numDiscount.toFixed(2).replace(".", ",")})</span>` : ""}</td>
         </tr>
         <tr>
           <td style="padding: 12px 16px; color: #a1a1aa; font-size: 12px;">SINAL DE RESERVA (R$ 100)</td>
@@ -805,19 +1154,20 @@ app.post("/api/send-booking-email", globalApiLimiter, async (req, res) => {
       console.error(`[Email] Error sending client email to ${clientEmail}:`, clientErr);
     }
 
-    // Send Admin Email
+    // Send Admin Notification Email to all admin recipients
     try {
       await transporter.sendMail({
         from: `"Painel Triângulo" <${process.env.SMTP_USER || "contato@triangulofotoclub.com.br"}>`,
-        to: adminEmail,
-        subject: `📸 NOVO PEDIDO DE RESERVA: #${bookingId} - ${clientName}`,
+        to: adminRecipients.join(", "),
+        replyTo: clientEmail,
+        subject: `📸 NOVA RESERVA #${bookingId} • ${date} (${timeSlot}) - ${clientName}`,
         html: adminHtml,
         attachments,
       });
       adminEmailSent = true;
-      console.log(`[Email] Booking notification email successfully sent to admin (${adminEmail}).`);
+      console.log(`[Email] Booking notification email successfully sent to admins (${adminRecipients.join(", ")}).`);
     } catch (adminErr) {
-      console.error(`[Email] Error sending admin email to ${adminEmail}:`, adminErr);
+      console.error(`[Email] Error sending admin email to ${adminRecipients.join(", ")}:`, adminErr);
     }
 
     return res.json({ 
@@ -833,11 +1183,11 @@ app.post("/api/send-booking-email", globalApiLimiter, async (req, res) => {
 });
 
 // 3. API endpoint for Monthly Security & Audit Report
-app.post("/api/send-security-report-email", strictApiLimiter, async (req, res) => {
+app.post("/api/send-security-report-email", requireAdminAuth, strictApiLimiter, async (req, res) => {
   const adminEmail = process.env.ADMIN_EMAIL || process.env.SMTP_USER || "contato@triangulofotoclub.com.br";
   const { period, totalEvents = 142, rateLimitTriggers = 8, suspiciousInputs = 0, backupsExecuted = 30 } = req.body || {};
 
-  const reportPeriod = period || new Date().toLocaleDateString("pt-BR", { month: "long", year: "numeric" });
+  const reportPeriod = escapeHtml(period || new Date().toLocaleDateString("pt-BR", { month: "long", year: "numeric" }));
   const generatedAt = new Date().toLocaleString("pt-BR", { timeZone: "America/Sao_Paulo" });
 
   try {
@@ -864,7 +1214,7 @@ app.post("/api/send-security-report-email", strictApiLimiter, async (req, res) =
           <td style="padding: 12px 16px; border-bottom: 1px solid #2e2e32; color: #f59e0b; font-weight: bold; font-family: monospace;">${rateLimitTriggers} tentativas mitigadas</td>
         </tr>
         <tr>
-          <td style="padding: 12px 16px; border-bottom: 1px solid #2e2e32; color: #a1a1aa; font-size: 12px;">SANIATIZAÇÕES / TENTATIVAS DE INJECTION</td>
+          <td style="padding: 12px 16px; border-bottom: 1px solid #2e2e32; color: #a1a1aa; font-size: 12px;">SANITIZAÇÕES / TENTATIVAS DE INJECTION</td>
           <td style="padding: 12px 16px; border-bottom: 1px solid #2e2e32; color: #10b981; font-weight: bold; font-family: monospace;">${suspiciousInputs} intrusões (0 vulnerabilidades)</td>
         </tr>
         <tr>
@@ -908,7 +1258,7 @@ app.post("/api/send-security-report-email", strictApiLimiter, async (req, res) =
 });
 
 // 4. API endpoint for Performance & Metrics Report
-app.post("/api/send-performance-report-email", strictApiLimiter, async (req, res) => {
+app.post("/api/send-performance-report-email", requireAdminAuth, strictApiLimiter, async (req, res) => {
   const adminEmail = process.env.ADMIN_EMAIL || process.env.SMTP_USER || "contato@triangulofotoclub.com.br";
   const { 
     period = "Balanço Recente", 
@@ -991,25 +1341,57 @@ app.post("/api/send-performance-report-email", strictApiLimiter, async (req, res
 });
 
 // 5. API endpoint for Cancelled Booking Notification
-app.post("/api/send-cancelled-booking-email", strictApiLimiter, async (req, res) => {
+app.post("/api/send-cancelled-booking-email", requireAuth, strictApiLimiter, async (req, res) => {
+  const authUser = (req as any).authUser as { uid: string; email: string };
   const { 
-    bookingId, 
-    clientName, 
-    clientEmail, 
-    clientPhone, 
-    spaceName, 
-    date, 
-    timeSlot, 
+    bookingId: rawBookingId, 
+    clientName: rawClientName, 
+    clientEmail: rawClientEmail, 
+    clientPhone: rawClientPhone, 
+    spaceName: rawSpaceName, 
+    date: rawDate, 
+    timeSlot: rawTimeSlot, 
     totalPrice, 
     depositPaid,
-    cancelledBy = "Administrador / Painel"
+    cancelledBy: rawCancelledBy = "Administrador / Painel"
   } = req.body;
 
-  if (!bookingId) {
+  const clientEmail = ADMIN_EMAILS.has(authUser.email) ? String(rawClientEmail || authUser.email) : authUser.email;
+  const bookingId = escapeHtml(rawBookingId);
+  const clientName = escapeHtml(rawClientName || "Cliente");
+  const clientPhone = escapeHtml(rawClientPhone || "-");
+  const spaceName = escapeHtml(rawSpaceName || "Triângulo Estúdio");
+  const date = escapeHtml(rawDate || "-");
+  const timeSlot = escapeHtml(rawTimeSlot || "-");
+  const cancelledBy = escapeHtml(rawCancelledBy);
+
+  if (!rawBookingId) {
     return res.status(400).json({ error: "ID da reserva é obrigatório." });
   }
 
-  const adminEmail = process.env.ADMIN_EMAIL || process.env.SMTP_USER || "contato@triangulofotoclub.com.br";
+  const adminRecipients = getAdminNotificationRecipients();
+
+  // Securely release public booked_slots/{bookingId} after verifying ownership or admin role
+  try {
+    const serverDb = getServerDb();
+    if (serverDb) {
+      const cleanId = String(rawBookingId).trim();
+      const bookingRef = doc(serverDb, "bookings", cleanId);
+      const bookingSnap = await getDoc(bookingRef);
+      const isAdminCaller = ADMIN_EMAILS.has(authUser.email);
+      const isOwnerCaller = bookingSnap.exists() && bookingSnap.data()?.userId === authUser.uid;
+
+      if (isAdminCaller || isOwnerCaller) {
+        const slotRef = doc(serverDb, "booked_slots", cleanId);
+        const slotSnap = await getDoc(slotRef);
+        if (slotSnap.exists()) {
+          await updateDoc(slotRef, { status: "Cancelada" });
+        }
+      }
+    }
+  } catch (slotErr) {
+    console.warn("[BOOKED_SLOTS] Could not sync cancelled slot on server:", slotErr);
+  }
 
   try {
     const transporter = getSMTPTransporter();
@@ -1057,7 +1439,7 @@ app.post("/api/send-cancelled-booking-email", strictApiLimiter, async (req, res)
       </table>
 
       <div style="background-color: #3f1a1a; border: 1px solid #7f1d1d; padding: 14px; border-radius: 6px; margin: 24px 0; color: #fca5a5; font-size: 13px; line-height: 1.5;">
-        📜 <strong>Cláusula 9ª - Cancelamento:</strong> Cancelamentos ocorridos com menos de 48h de antecedência sujeitam-se à retenção do sinal de R$ 100,00 nos termos do instrumento contratual.
+        📜 <strong>Cláusula 9ª — Remarcação & Cancelamento:</strong> Cancelamentos de data <strong>não restituem</strong> o valor da reserva; quando comunicados com pelo menos <strong>48h de antecedência</strong>, o valor pago fica como <strong>saldo/crédito válido por 30 dias</strong> para remarcação. Solicitações com menos de 48h implicam na perda do valor de reserva.
       </div>
 
       <div style="text-align: center; margin: 30px 0 10px 0;">
@@ -1072,10 +1454,10 @@ app.post("/api/send-cancelled-booking-email", strictApiLimiter, async (req, res)
       bodyHtml
     );
 
-    // Send to Admin
+    // Send to Admin recipients
     await transporter.sendMail({
       from: `"Painel Triângulo" <${process.env.SMTP_USER || "contato@triangulofotoclub.com.br"}>`,
-      to: adminEmail,
+      to: adminRecipients.join(", "),
       subject: `⚠️ RESERVA CANCELADA: #${bookingId} - ${clientName || "Cliente"}`,
       html: adminHtml,
     });
@@ -1098,7 +1480,7 @@ app.post("/api/send-cancelled-booking-email", strictApiLimiter, async (req, res)
 });
 
 // 6. API Endpoint para Simulação e Disparo de E-mails de Confirmação (Todas as Hipóteses)
-app.post("/api/simulate-all-emails", strictApiLimiter, async (req, res) => {
+app.post("/api/simulate-all-emails", requireAdminAuth, strictApiLimiter, async (req, res) => {
   const { targetEmail, hypothesis = "all" } = req.body || {};
   const destEmail = targetEmail || process.env.ADMIN_EMAIL || process.env.SMTP_USER || "contato@triangulofotoclub.com.br";
 
@@ -1347,21 +1729,25 @@ app.post("/api/payment/infinitepay", strictApiLimiter, async (req, res) => {
     cycleMonths, 
     clientName, 
     clientEmail, 
-    clientPhone, 
-    customHandle 
+    clientPhone,
+    discountAmount,
+    hours
   } = req.body;
 
   if (!amount) {
     return res.status(400).json({ error: "Faltam parâmetros de valor." });
   }
 
-  // Handle / Tag do Usuário na InfinitePay (Default: daluz_jef)
-  const handle = customHandle || process.env.INFINITEPAY_HANDLE || "daluz_jef";
+  // Handle / Tag oficial do Estabelecimento na InfinitePay (sempre controlado pelo servidor)
+  const handle = process.env.INFINITEPAY_HANDLE || "daluz_jef";
   const orderNsu = bookingId || planId || "RES-" + Math.floor(10000 + Math.random() * 90000);
   const numAmount = Number(amount) || 100;
+  const numDiscount = Number(discountAmount) || 0;
+  const discountLabel = numDiscount > 0 ? ` (Desc. R$ ${numDiscount.toFixed(2).replace(".", ",")})` : "";
+  const hoursLabel = hours ? ` ${hours}h` : "";
   const description = planId 
     ? `Plano Coworking ${planId.toUpperCase()} (${cycleMonths} Meses) - Estúdio Triângulo` 
-    : `Sinal de Reserva - Estúdio Triângulo - ID #${orderNsu}`;
+    : `Sinal de Reserva${hoursLabel}${discountLabel} - Estúdio Triângulo - ID #${orderNsu}`;
 
   const hostUrl = process.env.APP_URL || "https://trianguloestudio.online";
   const amountInCents = Math.round(numAmount * 100);
@@ -1447,20 +1833,18 @@ const handleInfinitePayWebhook = async (req: express.Request, res: express.Respo
   const payload = req.body || {};
   console.log("🔔 [InfinitePay Webhook Notificação Recebida]:", JSON.stringify(payload));
 
-  // Validação opcional de assinatura / segredo via cabeçalho ou parâmetro de consulta se configurado
+  // Validação obrigatória de segredo do Webhook
   const webhookSecret = process.env.INFINITEPAY_WEBHOOK_SECRET;
-  if (webhookSecret) {
-    const reqSecret = req.headers["x-infinitepay-secret"] || req.headers["x-webhook-secret"] || req.query.secret;
-    if (reqSecret && reqSecret !== webhookSecret) {
-      console.warn("⚠️ [InfinitePay Webhook] Segredo do Webhook inválido.");
-      return res.status(401).json({ error: "Assinatura ou segredo do Webhook inválido." });
-    }
+  const reqSecret = String(req.headers["x-infinitepay-secret"] || req.headers["x-webhook-secret"] || req.query.secret || "");
+  if (!webhookSecret || reqSecret !== webhookSecret) {
+    console.warn("⚠️ [InfinitePay Webhook] Rejeitado: segredo ausente ou inválido.");
+    return res.status(401).json({ error: "Assinatura ou segredo do Webhook inválido." });
   }
 
   // Extrai identificadores e status flexíveis do payload da InfinitePay
   const order_nsu = payload.order_nsu || payload.metadata || payload.data?.order_nsu || payload.data?.metadata;
   const transaction_nsu = payload.transaction_nsu || payload.data?.transaction_nsu || payload.id || "TX-" + Date.now();
-  const rawStatus = (payload.status || payload.event || payload.data?.status || "approved").toString().toLowerCase();
+  const rawStatus = String(payload.status || payload.event || payload.data?.status || "").toLowerCase();
   const receipt_url = payload.receipt_url || payload.data?.receipt_url || null;
 
   if (!order_nsu && !transaction_nsu) {
@@ -1483,12 +1867,12 @@ const handleInfinitePayWebhook = async (req: express.Request, res: express.Respo
 
           // Determina o status da reserva no sistema
           const isApproved = ["approved", "paid", "paid_out", "success", "completed", "pago", "aprovado"].some(s => rawStatus.includes(s));
-          const newStatus = isApproved ? "Pagamento Aprovado" : "Pendente";
+          const newStatus = isApproved ? "Reservada" : "Pendente";
 
-          // Atualiza status e marca o sinal como pago com baixa automática no Firestore
+          // Atualiza status no Firestore — só marca depositPaid=true quando realmente aprovado
           await updateDoc(bookingRef, {
-            depositPaid: true,
-            depositPaidAt: paidAt,
+            depositPaid: isApproved,
+            ...(isApproved ? { depositPaidAt: paidAt } : {}),
             status: newStatus,
             paymentStatus: isApproved ? "Aprovado" : "Pendente",
             paymentMethod: "infinitepay",
@@ -1497,46 +1881,48 @@ const handleInfinitePayWebhook = async (req: express.Request, res: express.Respo
             updatedAt: paidAt
           });
 
-          console.log(`✅ [BAIXA AUTOMÁTICA CONCLUÍDA] Reserva #${bookingId} atualizada para STATUS '${newStatus}' & Sinal Pago no Firestore.`);
+          console.log(`✅ [WEBHOOK PROCESSADO] Reserva #${bookingId} atualizada para STATUS '${newStatus}' (approved=${isApproved}).`);
 
-          // Envia e-mail de confirmação para o Cliente e para o Admin
-          try {
-            const transporter = getSMTPTransporter();
-            const adminEmail = process.env.ADMIN_EMAIL || process.env.SMTP_USER || "contato@triangulofotoclub.com.br";
-            const clientEmail = bookingData.clientEmail;
+          // Só envia e-mail de aprovação quando o pagamento foi realmente aprovado
+          if (isApproved) {
+            try {
+              const transporter = getSMTPTransporter();
+              const adminEmail = process.env.ADMIN_EMAIL || process.env.SMTP_USER || "contato@triangulofotoclub.com.br";
+              const clientEmail = bookingData.clientEmail;
 
-            if (clientEmail && transporter) {
-              const mailOptions = {
-                from: `"Estúdio Triângulo" <${process.env.SMTP_USER || "contato@triangulofotoclub.com.br"}>`,
-                to: clientEmail,
-                cc: adminEmail,
-                subject: `✅ Pagamento Aprovado! Reserva #${bookingId} Confirmada`,
-                html: `
-                  <div style="font-family: Arial, sans-serif; background-color: #111113; color: #ffffff; padding: 24px; border-radius: 8px; border: 1px solid #27272a;">
-                    <h2 style="color: #ef4444; margin-top: 0; font-size: 20px;">✅ Pagamento Aprovado com Sucesso!</h2>
-                    <p>Olá, <strong style="color: #ffffff;">${bookingData.clientName || "Cliente"}</strong>!</p>
-                    <p>Recebemos a confirmação de pagamento da sua reserva no valor do sinal via InfinitePay.</p>
-                    
-                    <div style="background-color: #18181b; padding: 16px; border-radius: 6px; margin: 18px 0; border: 1px solid #3f3f46;">
-                      <p style="margin: 4px 0; font-family: monospace;"><strong>CÓDIGO DA RESERVA:</strong> #${bookingId}</p>
-                      <p style="margin: 4px 0;"><strong>ESPAÇO:</strong> ${bookingData.spaceName || "Estúdio"}</p>
-                      <p style="margin: 4px 0;"><strong>DATA:</strong> ${bookingData.date || "-"}</p>
-                      <p style="margin: 4px 0;"><strong>HORÁRIO:</strong> ${bookingData.timeSlot || "-"}</p>
-                      <p style="margin: 4px 0; color: #10b981;"><strong>STATUS:</strong> PAGAMENTO APROVADO 🔴</p>
-                      <p style="margin: 4px 0; font-size: 12px; color: #a1a1aa;"><strong>TRANSAÇÃO INFINITEPAY:</strong> ${transaction_nsu}</p>
+              if (clientEmail && transporter) {
+                const mailOptions = {
+                  from: `"Estúdio Triângulo" <${process.env.SMTP_USER || "contato@triangulofotoclub.com.br"}>`,
+                  to: clientEmail,
+                  cc: adminEmail,
+                  subject: `✅ Pagamento Aprovado! Reserva #${escapeHtml(bookingId)} Confirmada`,
+                  html: `
+                    <div style="font-family: Arial, sans-serif; background-color: #111113; color: #ffffff; padding: 24px; border-radius: 8px; border: 1px solid #27272a;">
+                      <h2 style="color: #ef4444; margin-top: 0; font-size: 20px;">✅ Pagamento Aprovado com Sucesso!</h2>
+                      <p>Olá, <strong style="color: #ffffff;">${escapeHtml(bookingData.clientName || "Cliente")}</strong>!</p>
+                      <p>Recebemos a confirmação de pagamento da sua reserva no valor do sinal via InfinitePay.</p>
+                      
+                      <div style="background-color: #18181b; padding: 16px; border-radius: 6px; margin: 18px 0; border: 1px solid #3f3f46;">
+                        <p style="margin: 4px 0; font-family: monospace;"><strong>CÓDIGO DA RESERVA:</strong> #${escapeHtml(bookingId)}</p>
+                        <p style="margin: 4px 0;"><strong>ESPAÇO:</strong> ${escapeHtml(bookingData.spaceName || "Estúdio")}</p>
+                        <p style="margin: 4px 0;"><strong>DATA:</strong> ${escapeHtml(bookingData.date || "-")}</p>
+                        <p style="margin: 4px 0;"><strong>HORÁRIO:</strong> ${escapeHtml(bookingData.timeSlot || "-")}</p>
+                        <p style="margin: 4px 0; color: #10b981;"><strong>STATUS:</strong> PAGAMENTO APROVADO 🔴</p>
+                        <p style="margin: 4px 0; font-size: 12px; color: #a1a1aa;"><strong>TRANSAÇÃO INFINITEPAY:</strong> ${escapeHtml(transaction_nsu)}</p>
+                      </div>
+
+                      <p style="color: #d4d4d8; font-size: 14px;">A baixa automática foi realizada com sucesso em nosso sistema e o seu horário está garantido!</p>
+                      <hr style="border: 0; border-top: 1px solid #27272a; margin: 20px 0;" />
+                      <p style="font-size: 11px; color: #71717a; margin-bottom: 0;">Estúdio Triângulo • contato@triangulofotoclub.com.br</p>
                     </div>
-
-                    <p style="color: #d4d4d8; font-size: 14px;">A baixa automática foi realizada com sucesso em nosso sistema e o seu horário está garantido!</p>
-                    <hr style="border: 0; border-top: 1px solid #27272a; margin: 20px 0;" />
-                    <p style="font-size: 11px; color: #71717a; margin-bottom: 0;">Estúdio Triângulo • contato@triangulofotoclub.com.br</p>
-                  </div>
-                `
-              };
-              await transporter.sendMail(mailOptions);
-              console.log(`✉️ [E-MAIL ENVIADO VIA WEBHOOK] Baixa automática notificada para ${clientEmail}`);
+                  `
+                };
+                await transporter.sendMail(mailOptions);
+                console.log(`✉️ [E-MAIL ENVIADO VIA WEBHOOK] Baixa automática notificada para ${clientEmail}`);
+              }
+            } catch (emailErr) {
+              console.warn("[WEBHOOK EMAIL ERROR]:", emailErr);
             }
-          } catch (emailErr) {
-            console.warn("[WEBHOOK EMAIL ERROR]:", emailErr);
           }
         } else {
           console.warn(`[WEBHOOK WARNING] Reserva #${bookingId} não encontrada no banco de dados para dar baixa.`);
@@ -1608,14 +1994,31 @@ const galleryMap: Record<string, string> = {
   hero_banner_custom: "hero_banner_custom.webp"
 };
 
-// Permanent database-backed media delivery endpoint
+// Permanent database-backed media delivery endpoint (supports ?w=480 | ?w=960 | ?w=180 responsive variants)
 app.get("/api/media/:id", async (req, res) => {
   try {
-    const rawId = req.params.id;
-    const id = rawId.replace(/\.[a-zA-Z0-9]+$/, "");
+    const rawId = path.basename(String(req.params.id || ""));
+    const id = rawId.replace(/\.[a-zA-Z0-9]+$/, "").replace(/[^a-zA-Z0-9_-]/g, "");
+    if (!id) {
+      return res.status(400).send("Invalid media id");
+    }
 
-    // 1. Direct match in gallery assets
+    const reqWidthRaw = Number(req.query.w);
+    const allowedWidths = [180, 480, 960] as const;
+    const requestedWidth = allowedWidths.includes(reqWidthRaw as any) ? (reqWidthRaw as 180 | 480 | 960) : null;
+    const variantId = requestedWidth ? `${id}_${requestedWidth}w` : id;
+
+    // 1. Direct match in gallery assets (with responsive variant support)
     if (galleryMap[id]) {
+      if (requestedWidth && (requestedWidth === 480 || requestedWidth === 960) && id !== "hero_banner_custom") {
+        const stem = path.parse(galleryMap[id]).name;
+        const respPath = path.join(process.cwd(), "public", "images", "gallery", "responsive", `${stem}-${requestedWidth}w.webp`);
+        if (fs.existsSync(respPath)) {
+          res.setHeader("Content-Type", "image/webp");
+          res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+          return res.sendFile(respPath);
+        }
+      }
       const gPath = id === "hero_banner_custom"
         ? path.join(process.cwd(), "public", "images", "hero", galleryMap[id])
         : path.join(process.cwd(), "public", "images", "gallery", galleryMap[id]);
@@ -1626,40 +2029,82 @@ app.get("/api/media/:id", async (req, res) => {
       }
     }
 
-    // 2. Direct match in local photos cache
+    // 2. Exact stem match in local photos cache (variant first, then base with on-the-fly resize if needed)
     if (fs.existsSync(photosDir)) {
-      const cached = fs.readdirSync(photosDir).find(f => f.startsWith(id));
-      if (cached) {
-        const cPath = path.join(photosDir, cached);
-        const ext = path.extname(cPath).slice(1);
+      const files = fs.readdirSync(photosDir);
+      const cachedVariant = files.find((f) => path.parse(f).name === variantId);
+      if (cachedVariant) {
+        const cPath = path.join(photosDir, cachedVariant);
+        const ext = path.extname(cPath).slice(1).toLowerCase();
+        if (ext === "svg") return res.status(403).send("Unsupported media format");
         res.setHeader("Content-Type", ext === "jpg" ? "image/jpeg" : `image/${ext}`);
         res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
         return res.sendFile(cPath);
+      }
+
+      if (requestedWidth) {
+        const cachedBase = files.find((f) => path.parse(f).name === id);
+        if (cachedBase) {
+          const basePath = path.join(photosDir, cachedBase);
+          try {
+            const resized = await sharp(basePath)
+              .rotate()
+              .resize({ width: requestedWidth, withoutEnlargement: true })
+              .webp({ quality: requestedWidth <= 480 ? 78 : 82 })
+              .toBuffer();
+            try {
+              fs.writeFileSync(path.join(photosDir, `${variantId}.webp`), resized);
+            } catch (_) {}
+            res.setHeader("Content-Type", "image/webp");
+            res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+            return res.send(resized);
+          } catch (_) {
+            // Fall through to base file
+          }
+        }
       }
     }
 
     // 3. Fallback: Fetch directly from permanent Firestore database collection site_media
     const db = getServerDb();
     if (db) {
-      const snap = await getDoc(doc(db, "site_media", id));
-      if (snap.exists()) {
-        const data = snap.data();
-        const dataUrl = data.dataUrl || data.base64;
-        if (dataUrl) {
-          const matches = dataUrl.match(/^data:image\/([a-zA-Z0-9+]+);base64,(.+)$/);
-          const mimeType = matches ? `image/${matches[1]}` : (data.mimeType || "image/webp");
-          const b64 = matches ? matches[2] : dataUrl;
-          const buffer = Buffer.from(b64, "base64");
+      const lookupIds = requestedWidth ? [variantId, id] : [id];
+      for (const lookupId of lookupIds) {
+        const snap = await getDoc(doc(db, "site_media", lookupId));
+        if (snap.exists()) {
+          const data = snap.data();
+          const dataUrl = data.dataUrl || data.base64;
+          if (dataUrl) {
+            const matches = dataUrl.match(/^data:image\/(webp|jpeg|jpg|png);base64,(.+)$/i);
+            if (!matches) {
+              return res.status(415).send("Unsupported media format");
+            }
+            const extRaw = matches[1].toLowerCase();
+            let mimeType = extRaw === "jpg" ? "image/jpeg" : `image/${extRaw}`;
+            let safeExt = extRaw === "jpeg" ? "jpg" : extRaw;
+            let buffer: Buffer = Buffer.from(matches[2], "base64");
 
-          // Save to local cache directory for lightning-fast future loads
-          try {
-            const ext = mimeType.split("/")[1] || "webp";
-            fs.writeFileSync(path.join(photosDir, `${id}.${ext}`), buffer);
-          } catch (_) {}
+            // If we fell back to the base doc while a responsive width was requested, resize on-the-fly
+            if (requestedWidth && lookupId === id) {
+              try {
+                buffer = await sharp(buffer)
+                  .rotate()
+                  .resize({ width: requestedWidth, withoutEnlargement: true })
+                  .webp({ quality: requestedWidth <= 480 ? 78 : 82 })
+                  .toBuffer();
+                mimeType = "image/webp";
+                safeExt = "webp";
+              } catch (_) {}
+            }
 
-          res.setHeader("Content-Type", mimeType);
-          res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
-          return res.send(buffer);
+            try {
+              fs.writeFileSync(path.join(photosDir, `${variantId}.${safeExt}`), buffer);
+            } catch (_) {}
+
+            res.setHeader("Content-Type", mimeType);
+            res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+            return res.send(buffer);
+          }
         }
       }
     }
@@ -1678,31 +2123,28 @@ app.get("/api/media/:id", async (req, res) => {
   }
 });
 
-// Dedicated admin image upload endpoint with dual persistence:
-// 1. Local disk cache
-// 2. Permanent Firestore Database (site_media) so photos NEVER disappear
-app.post("/api/admin/upload-photo", async (req, res) => {
+// Dedicated admin image upload endpoint with automatic Sharp multi-size optimization & dual persistence:
+// 1. Local disk cache (uploads/photos/)
+// 2. Permanent Firestore Database (site_media) when safely under 1 MiB doc limit
+app.post("/api/admin/upload-photo", requireAdminAuth, strictApiLimiter, async (req, res) => {
   try {
-    const { imageBase64, filename } = req.body;
+    const { imageBase64, filename, profile: rawProfile = "gallery" } = req.body;
     if (!imageBase64 || typeof imageBase64 !== "string") {
       return res.status(400).json({ error: "Dado da imagem não fornecido ou inválido." });
     }
 
-    const matches = imageBase64.match(/^data:image\/([a-zA-Z0-9+]+);base64,(.+)$/);
-    let ext = "webp";
-    let buffer: Buffer;
-
-    if (matches) {
-      const mimeType = matches[1];
-      ext = mimeType === "jpeg" ? "jpg" : (mimeType === "svg+xml" ? "svg" : mimeType);
-      buffer = Buffer.from(matches[2], "base64");
-    } else {
-      buffer = Buffer.from(imageBase64, "base64");
+    const matches = imageBase64.match(/^data:image\/(webp|jpeg|jpg|png);base64,(.+)$/i);
+    if (!matches) {
+      return res.status(400).json({ error: "Formato não suportado. Envie apenas imagens WebP, JPG ou PNG." });
     }
 
-    if (buffer.length > 20 * 1024 * 1024) {
-      return res.status(400).json({ error: "A imagem excede o tamanho máximo de 20MB." });
+    const rawBuffer = Buffer.from(matches[2], "base64");
+    if (rawBuffer.length > 8 * 1024 * 1024) {
+      return res.status(400).json({ error: "A imagem excede o tamanho máximo de 8MB." });
     }
+
+    const allowedProfiles = ["gallery", "hero", "logo", "contract_logo", "favicon", "avatar"] as const;
+    const profile = allowedProfiles.includes(rawProfile) ? rawProfile : "gallery";
 
     const timestamp = Date.now();
     const cleanBaseName = (filename || "foto")
@@ -1711,45 +2153,151 @@ app.post("/api/admin/upload-photo", async (req, res) => {
       .toLowerCase()
       .slice(0, 40);
     const mediaId = `media_${timestamp}_${cleanBaseName}`;
-    const finalFilename = `${timestamp}_${cleanBaseName}.${ext}`;
-    const filePath = path.join(photosDir, finalFilename);
-
-    // 1. Write to local server photosDir
-    fs.writeFileSync(filePath, buffer);
-
-    // 2. Write permanently to Firestore database collection site_media
     const db = getServerDb();
-    if (db) {
-      try {
-        const fullDataUrl = matches ? imageBase64 : `data:image/${ext};base64,${imageBase64}`;
-        await setDoc(doc(db, "site_media", mediaId), {
-          id: mediaId,
-          filename: finalFilename,
-          mimeType: `image/${ext}`,
-          sizeBytes: buffer.length,
-          dataUrl: fullDataUrl,
-          permanent: true,
-          category: "admin_upload",
-          createdAt: new Date().toISOString()
-        });
-        console.log(`💾 [DATABASE STORAGE] Imagem gravada permanentemente no Firestore: site_media/${mediaId}`);
-      } catch (dbErr) {
-        console.error("Warning: Could not save to Firestore site_media:", dbErr);
+
+    const saveVariant = async (variantId: string, buf: Buffer, ext: "webp" | "png", category: string) => {
+      const mimeType = ext === "png" ? "image/png" : "image/webp";
+      const fileName = `${variantId}.${ext}`;
+      fs.writeFileSync(path.join(photosDir, fileName), buf);
+      const dataUrl = `data:${mimeType};base64,${buf.toString("base64")}`;
+      if (db && dataUrl.length < 900_000) {
+        try {
+          await setDoc(doc(db, "site_media", variantId), {
+            id: variantId,
+            filename: fileName,
+            mimeType,
+            sizeBytes: buf.length,
+            dataUrl,
+            permanent: true,
+            category,
+            createdAt: new Date().toISOString(),
+          });
+        } catch (dbErr) {
+          console.error(`Warning: Could not save site_media/${variantId}:`, dbErr);
+        }
       }
+      return { sizeKb: Math.round(buf.length / 1024), fileName };
+    };
+
+    const safeTrimmed = async (buf: Buffer): Promise<Buffer> => {
+      try {
+        return await sharp(buf).rotate().trim().toBuffer();
+      } catch {
+        return await sharp(buf).rotate().toBuffer();
+      }
+    };
+
+    if (profile === "favicon") {
+      const icon64 = await sharp(rawBuffer)
+        .rotate()
+        .resize(64, 64, { fit: "cover", position: "center" })
+        .png({ compressionLevel: 9 })
+        .toBuffer();
+      const icon180 = await sharp(rawBuffer)
+        .rotate()
+        .resize(180, 180, { fit: "cover", position: "center" })
+        .png({ compressionLevel: 9 })
+        .toBuffer();
+
+      const mainInfo = await saveVariant(mediaId, icon64, "png", "branding_favicon");
+      await saveVariant(`${mediaId}_180w`, icon180, "png", "branding_favicon_apple");
+
+      return res.json({
+        success: true,
+        url: `/api/media/${mediaId}`,
+        appleTouchUrl: `/api/media/${mediaId}?w=180`,
+        id: mediaId,
+        profile,
+        sizeKb: mainInfo.sizeKb,
+        filename: mainInfo.fileName,
+      });
     }
 
-    const permanentUrl = `/api/media/${mediaId}`;
-    const publicUploadUrl = `/uploads/photos/${finalFilename}`;
+    if (profile === "contract_logo") {
+      const trimmed = await safeTrimmed(rawBuffer);
+      const logoPng = await sharp(trimmed)
+        .resize({ width: 600, withoutEnlargement: true })
+        .png({ compressionLevel: 9 })
+        .toBuffer();
+      const mainInfo = await saveVariant(mediaId, logoPng, "png", "branding_contract_logo");
 
-    console.log(`📸 [ADMIN UPLOAD] Foto salva com sucesso: ${permanentUrl} (${Math.round(buffer.length / 1024)} KB)`);
+      return res.json({
+        success: true,
+        url: `/api/media/${mediaId}`,
+        id: mediaId,
+        profile,
+        sizeKb: mainInfo.sizeKb,
+        filename: mainInfo.fileName,
+      });
+    }
+
+    if (profile === "logo") {
+      const trimmed = await safeTrimmed(rawBuffer);
+      const logoWebp = await sharp(trimmed)
+        .resize({ width: 480, withoutEnlargement: true })
+        .webp({ quality: 92, alphaQuality: 100 })
+        .toBuffer();
+      const mainInfo = await saveVariant(mediaId, logoWebp, "webp", "branding_logo");
+
+      return res.json({
+        success: true,
+        url: `/api/media/${mediaId}`,
+        id: mediaId,
+        profile,
+        sizeKb: mainInfo.sizeKb,
+        filename: mainInfo.fileName,
+      });
+    }
+
+    if (profile === "avatar") {
+      const avatarBuf = await sharp(rawBuffer)
+        .rotate()
+        .resize(256, 256, { fit: "cover", position: "center" })
+        .webp({ quality: 82 })
+        .toBuffer();
+      const mainInfo = await saveVariant(mediaId, avatarBuf, "webp", "avatar");
+
+      return res.json({
+        success: true,
+        url: `/api/media/${mediaId}`,
+        id: mediaId,
+        profile,
+        sizeKb: mainInfo.sizeKb,
+        filename: mainInfo.fileName,
+      });
+    }
+
+    // Default: hero / gallery — generate 3 responsive WebP variants (desktop, 960w mobile, 480w thumb)
+    const maxDesktop = profile === "hero" ? 1920 : 1600;
+    const [desktopBuf, mobileBuf, thumbBuf] = await Promise.all([
+      sharp(rawBuffer).rotate().resize({ width: maxDesktop, withoutEnlargement: true }).webp({ quality: 84 }).toBuffer(),
+      sharp(rawBuffer).rotate().resize({ width: 960, withoutEnlargement: true }).webp({ quality: 82 }).toBuffer(),
+      sharp(rawBuffer).rotate().resize({ width: 480, withoutEnlargement: true }).webp({ quality: 78 }).toBuffer(),
+    ]);
+
+    const [desktopInfo, mobileInfo, thumbInfo] = await Promise.all([
+      saveVariant(mediaId, desktopBuf, "webp", `admin_${profile}`),
+      saveVariant(`${mediaId}_960w`, mobileBuf, "webp", `admin_${profile}_mobile`),
+      saveVariant(`${mediaId}_480w`, thumbBuf, "webp", `admin_${profile}_thumb`),
+    ]);
+
+    const permanentUrl = `/api/media/${mediaId}`;
+    console.log(
+      `📸 [SHARP UPLOAD:${profile}] ${permanentUrl} → Desktop ${desktopInfo.sizeKb}KB | Mobile 960w ${mobileInfo.sizeKb}KB | Thumb 480w ${thumbInfo.sizeKb}KB`
+    );
 
     return res.json({
       success: true,
       url: permanentUrl,
-      localUrl: publicUploadUrl,
+      mobileUrl: `${permanentUrl}?w=960`,
+      thumbUrl: `${permanentUrl}?w=480`,
+      localUrl: `/uploads/photos/${desktopInfo.fileName}`,
       id: mediaId,
-      sizeKb: Math.round(buffer.length / 1024),
-      filename: finalFilename
+      profile,
+      sizeKb: desktopInfo.sizeKb,
+      mobileSizeKb: mobileInfo.sizeKb,
+      thumbSizeKb: thumbInfo.sizeKb,
+      filename: desktopInfo.fileName,
     });
   } catch (err: any) {
     console.error("Error in /api/admin/upload-photo:", err);
@@ -1780,7 +2328,7 @@ async function startServer() {
     const TWENTY_FOUR_HOURS = 24 * 60 * 60 * 1000;
     setTimeout(async () => {
       try {
-        const { runLogsBackup } = await import("./scripts/export-logs-backup.js");
+        const { runLogsBackup } = await import("./scripts/export-logs-backup.ts");
         await runLogsBackup();
       } catch (err) {
         console.warn("[DAILY EXPORT SCHEDULE] Initial snapshot deferred:", err);
@@ -1789,12 +2337,74 @@ async function startServer() {
 
     setInterval(async () => {
       try {
-        const { runLogsBackup } = await import("./scripts/export-logs-backup.js");
+        const { runLogsBackup } = await import("./scripts/export-logs-backup.ts");
         await runLogsBackup();
       } catch (err) {
         console.warn("[DAILY EXPORT SCHEDULE] Daily snapshot failed:", err);
       }
     }, TWENTY_FOUR_HOURS);
+
+    // Automated 24h Pre-Session Reminder Job (runs every hour)
+    const run24hSessionReminders = async () => {
+      try {
+        const db = getServerDb();
+        if (!db) return;
+        const tomorrow = new Date(Date.now() + 24 * 60 * 60 * 1000);
+        const yyyy = tomorrow.getFullYear();
+        const mm = String(tomorrow.getMonth() + 1).padStart(2, "0");
+        const dd = String(tomorrow.getDate()).padStart(2, "0");
+        const tomorrowIso = `${yyyy}-${mm}-${dd}`;
+
+        const snap = await getDocs(query(collection(db, "bookings"), where("date", "==", tomorrowIso)));
+        if (snap.empty) return;
+
+        const transporter = getSMTPTransporter();
+        const adminRecipients = getAdminNotificationRecipients();
+
+        for (const bDoc of snap.docs) {
+          const b = bDoc.data();
+          if (b.status === "Cancelada" || b.reminder24hSent === true || !b.clientEmail) continue;
+
+          const safeName = escapeHtml(b.clientName || "Cliente");
+          const safeId = escapeHtml(b.id || bDoc.id);
+          const safeSlot = escapeHtml(b.timeSlot || "-");
+          const remainingVal = Math.max(0, (Number(b.totalPrice) || 0) - (b.depositPaid ? 100 : 0));
+
+          const reminderBody = `
+            <p style="margin-top: 0;">Olá, <strong style="color:#ffffff;">${safeName}</strong>! Sua sessão no <strong>Triângulo Estúdio</strong> é <strong>amanhã (${dd}/${mm}/${yyyy})</strong>!</p>
+            <table width="100%" style="margin: 18px 0; border-collapse: collapse; background-color: #202022; border-radius: 6px; border: 1px solid #2e2e32;">
+              <tr><td style="padding: 10px 14px; border-bottom: 1px solid #2e2e32; color: #a1a1aa; font-size: 12px;">RESERVA</td><td style="padding: 10px 14px; border-bottom: 1px solid #2e2e32; color: #ffffff; font-weight: bold; font-family: monospace;">#${safeId}</td></tr>
+              <tr><td style="padding: 10px 14px; border-bottom: 1px solid #2e2e32; color: #a1a1aa; font-size: 12px;">HORÁRIO</td><td style="padding: 10px 14px; border-bottom: 1px solid #2e2e32; color: #d93838; font-weight: bold;">${safeSlot}</td></tr>
+              <tr><td style="padding: 10px 14px; border-bottom: 1px solid #2e2e32; color: #a1a1aa; font-size: 12px;">ENDEREÇO</td><td style="padding: 10px 14px; border-bottom: 1px solid #2e2e32; color: #ffffff;">Largo do Paissandu, 72 - Conj. 1803, Centro Histórico, SP (Metrôs República / São Bento / Anhangabaú)</td></tr>
+              <tr><td style="padding: 10px 14px; color: #a1a1aa; font-size: 12px;">SALDO NO DIA</td><td style="padding: 10px 14px; color: #10b981; font-weight: bold;">R$ ${remainingVal.toFixed(2).replace(".", ",")}</td></tr>
+            </table>
+            <div style="background-color: #3f1a1a; border: 1px solid #d93838; padding: 14px; border-radius: 6px; color: #fca5a5; font-size: 12px; line-height: 1.5;">
+              ⏰ <strong>Lembrete de Pontualidade:</strong> O horário da locação conta rigorosamente a partir do horário agendado. Atrasos não serão descontados nem compensados ao final da sessão. Chegue com 10 min de antecedência!
+            </div>
+          `;
+
+          try {
+            await transporter.sendMail({
+              from: `"Estúdio Triângulo" <${process.env.SMTP_USER || "contato@triangulofotoclub.com.br"}>`,
+              to: b.clientEmail,
+              cc: adminRecipients.join(", "),
+              subject: `⏰ Lembrete: Sua sessão no Triângulo Estúdio é amanhã (${dd}/${mm}) às ${safeSlot}`,
+              html: buildStandardEmail("⏰ Lembrete de Sessão — Amanhã!", "LEMBRETE 24H", `Reserva #${safeId} • ${dd}/${mm}/${yyyy} (${safeSlot})`, reminderBody),
+            });
+            await updateDoc(bDoc.ref, { reminder24hSent: true, reminder24hSentAt: new Date().toISOString() });
+            console.log(`⏰ [REMINDER 24H] Lembrete enviado para ${b.clientEmail} (Reserva #${safeId}).`);
+          } catch (mailErr) {
+            console.warn(`[REMINDER 24H] Erro ao enviar lembrete para #${safeId}:`, mailErr);
+          }
+        }
+      } catch (err) {
+        console.warn("[REMINDER 24H] Verificação adiada:", err);
+      }
+    };
+
+    const ONE_HOUR = 60 * 60 * 1000;
+    setTimeout(run24hSessionReminders, 30000);
+    setInterval(run24hSessionReminders, ONE_HOUR);
   });
 }
 

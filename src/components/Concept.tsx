@@ -21,9 +21,9 @@ export default function Concept() {
       "https://www.youtube.com/embed/wjVz3E63tSM?autoplay=1&mute=1&loop=1&playlist=wjVz3E63tSM&controls=1"
     ],
     pillar1Title: "Equipamento",
-    pillar1Desc: "Flashes Profoto de alto rendimento, acessórios de modelagem e câmeras de médio formato à disposição imediata para viabilizar seus projetos sem travas técnicas.",
+    pillar1Desc: "Tochas de estúdio Godox em trilhos aéreos pantográficos, softboxes, octaboxes e modificadores profissionais à disposição imediata para fotos, clipes e conteúdo sem travas técnicas.",
     pillar2Title: "Ambiente",
-    pillar2Desc: "Estúdios com arquitetura inteligente, climatizados, espaços amplos, isolamento acústico e luz natural abundante para total conforto e foco mental absoluto.",
+    pillar2Desc: "90m² em prédio histórico no centro de São Paulo com fundo infinito em U, quarto cênico, cenários vintage, varanda, banheiro, copa e privacidade total para suas sessões.",
     pillar3Title: "Conexão",
     pillar3Desc: "Muito mais que um espaço físico: um autêntico fotoclube para trocar referências, enriquecer portfólios, promover workshops e catalisar novos negócios em rede.",
     isoTitle: "ISO",
@@ -135,7 +135,7 @@ export default function Concept() {
   ];
 
   return (
-    <section id="conceito" className="py-24 bg-stone-950 text-white relative overflow-hidden">
+    <section id="conceito" className="py-24 bg-stone-950 text-white relative overflow-hidden scroll-mt-24">
       {/* Subtle grid backing layout */}
       <div className="absolute inset-0 bg-[linear-gradient(rgba(255,255,255,0.01)_1px,transparent_1px),linear-gradient(90deg,rgba(255,255,255,0.01)_1px,transparent_1px)] bg-[size:40px_40px] pointer-events-none opacity-40" />
 
@@ -179,7 +179,7 @@ export default function Concept() {
                       <span className="text-[#d93838] font-display font-medium text-lg">
                         {pillar.title}
                       </span>
-                      <pillar.icon size={16} className="text-zinc-500 group-hover:text-[#d93838] transition-colors" />
+                      <pillar.icon size={16} strokeWidth={1.75} aria-hidden="true" className="text-zinc-500 group-hover:text-[#d93838] transition-colors shrink-0" />
                     </div>
                     <div className="text-[10px] font-mono uppercase tracking-wider text-zinc-400 mb-1">
                       {pillar.meta}
@@ -260,19 +260,23 @@ export default function Concept() {
               {conceptData.videoUrls.length > 1 && (
                 <>
                   <button
+                    type="button"
                     onClick={handlePrevVideo}
+                    aria-label="Vídeo anterior"
                     className="absolute left-2 top-1/2 -translate-y-1/2 z-20 bg-black/70 hover:bg-brand-red text-white p-2 rounded-full border border-white/20 backdrop-blur-sm transition-all cursor-pointer opacity-80 hover:opacity-100"
                     title="Vídeo Anterior"
                   >
-                    <ChevronLeft size={18} />
+                    <ChevronLeft size={18} strokeWidth={1.75} aria-hidden="true" />
                   </button>
 
                   <button
+                    type="button"
                     onClick={handleNextVideo}
+                    aria-label="Próximo vídeo"
                     className="absolute right-2 top-1/2 -translate-y-1/2 z-20 bg-black/70 hover:bg-brand-red text-white p-2 rounded-full border border-white/20 backdrop-blur-sm transition-all cursor-pointer opacity-80 hover:opacity-100"
                     title="Próximo Vídeo"
                   >
-                    <ChevronRight size={18} />
+                    <ChevronRight size={18} strokeWidth={1.75} aria-hidden="true" />
                   </button>
                 </>
               )}
@@ -299,7 +303,9 @@ export default function Concept() {
                 </div>
 
                 <button
+                  type="button"
                   onClick={() => setIsAutoRotating(!isAutoRotating)}
+                  aria-label={isAutoRotating ? "Pausar rotação automática de vídeos" : "Ativar rotação automática de vídeos"}
                   className={cn(
                     "p-1.5 rounded text-[10px] font-mono border transition-all cursor-pointer flex items-center gap-1 shrink-0",
                     isAutoRotating
@@ -308,7 +314,7 @@ export default function Concept() {
                   )}
                   title={isAutoRotating ? "Pausar Rotação Automática" : "Ativar Rotação Automática"}
                 >
-                  {isAutoRotating ? <Pause size={12} /> : <Play size={12} />}
+                  {isAutoRotating ? <Pause size={12} strokeWidth={1.75} aria-hidden="true" /> : <Play size={12} strokeWidth={1.75} aria-hidden="true" />}
                   <span className="hidden sm:inline">{isAutoRotating ? "AUTO" : "PAUSA"}</span>
                 </button>
               </div>

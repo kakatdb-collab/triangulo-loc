@@ -4,7 +4,7 @@
   --font-sans: "Inter", system-ui, sans-serif;
   --font-display: "Space Grotesk", sans-serif;
   --font-mono: "JetBrains Mono", monospace;
-  
+
   --color-brand-red: #d93838;
   --color-studio-dark: #181818;
 }
@@ -12,6 +12,10 @@
 html {
   scroll-behavior: smooth;
   font-family: var(--font-sans);
+}
+
+body {
+  transition: background-color 0.25s ease, color 0.25s ease;
 }
 
 ::selection {
@@ -34,6 +38,9 @@ html {
   background: var(--color-brand-red);
 }
 
+/* =========================================================
+   TAILWIND V4 ANIMATIONS & MICRO-INTERACTIONS
+   ========================================================= */
 @keyframes fadeInUp {
   from {
     opacity: 0;
@@ -74,6 +81,37 @@ html {
   }
 }
 
+@keyframes shimmerSweep {
+  0% {
+    transform: translateX(-120%) skewX(-18deg);
+  }
+  100% {
+    transform: translateX(260%) skewX(-18deg);
+  }
+}
+
+@keyframes floatGentle {
+  0%, 100% {
+    transform: translateY(0px);
+  }
+  50% {
+    transform: translateY(-4px);
+  }
+}
+
+@keyframes marqueeScroll {
+  from {
+    transform: translateX(0);
+  }
+  to {
+    transform: translateX(calc(-100% - var(--marquee-gap, 1.25rem)));
+  }
+}
+
+.animate-marquee {
+  animation: marqueeScroll var(--marquee-duration, 38s) linear infinite;
+}
+
 .animate-fade-in-up {
   animation: fadeInUp 0.8s cubic-bezier(0.16, 1, 0.3, 1) forwards;
 }
@@ -91,6 +129,183 @@ html {
   animation: slowFadeIn 1s ease-out forwards;
 }
 
+.animate-float-gentle {
+  animation: floatGentle 4s ease-in-out infinite;
+}
+
+.btn-shimmer {
+  position: relative;
+  overflow: hidden;
+}
+.btn-shimmer::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  width: 40%;
+  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.25), transparent);
+  transform: translateX(-120%) skewX(-18deg);
+  transition: opacity 0.2s ease;
+  pointer-events: none;
+}
+.btn-shimmer:hover::after {
+  animation: shimmerSweep 0.85s ease forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* =========================================================
+   LIGHT THEME (Tailwind v4 CSS-First Semantic Palette)
+   Keeps #hero photography & solid CTA buttons crisp & vivid
+   ========================================================= */
+html.theme-light ::-webkit-scrollbar-track {
+  background: #f4f4f5;
+}
+html.theme-light ::-webkit-scrollbar-thumb {
+  background: #d4d4d8;
+}
+
+html.theme-light body,
+html.theme-light :not(#hero).bg-\[\#181818\] {
+  background-color: #f8f8f7 !important;
+  color: #18181b !important;
+}
+
+html.theme-light section#hero {
+  background-color: #181818 !important;
+  color: #ffffff !important;
+}
+
+html.theme-light section:not(#hero).bg-stone-950,
+html.theme-light footer.bg-\[\#111\],
+html.theme-light .bg-\[\#111\] {
+  background-color: #f4f4f5 !important;
+  color: #18181b !important;
+}
+
+html.theme-light section:not(#hero).bg-stone-900 {
+  background-color: #ffffff !important;
+  color: #18181b !important;
+}
+
+/* Cards & panels inside non-hero sections */
+html.theme-light section:not(#hero) .bg-stone-950,
+html.theme-light section:not(#hero) .bg-stone-950\/90,
+html.theme-light section:not(#hero) .bg-stone-900,
+html.theme-light section:not(#hero) .bg-stone-900\/90,
+html.theme-light section:not(#hero) .bg-stone-900\/80,
+html.theme-light section:not(#hero) .bg-stone-900\/30,
+html.theme-light footer .bg-stone-900,
+html.theme-light footer .bg-stone-950 {
+  background-color: #ffffff !important;
+  box-shadow: 0 2px 12px rgba(15, 23, 42, 0.05);
+}
+
+html.theme-light section:not(#hero) .bg-stone-800,
+html.theme-light footer .bg-stone-800 {
+  background-color: #f4f4f5 !important;
+  color: #18181b !important;
+}
+
+/* Text contrast inside non-hero sections & footer */
+html.theme-light section:not(#hero) .text-white,
+html.theme-light footer .text-white {
+  color: #18181b !important;
+}
+
+html.theme-light section:not(#hero) .text-zinc-100,
+html.theme-light section:not(#hero) .text-zinc-200,
+html.theme-light section:not(#hero) .text-stone-100,
+html.theme-light section:not(#hero) .text-stone-200,
+html.theme-light section:not(#hero) .text-stone-300,
+html.theme-light footer .text-zinc-100,
+html.theme-light footer .text-zinc-200 {
+  color: #18181b !important;
+}
+
+html.theme-light section:not(#hero) .text-zinc-300,
+html.theme-light section:not(#hero) .text-zinc-400,
+html.theme-light footer .text-zinc-300,
+html.theme-light footer .text-zinc-400 {
+  color: #52525b !important;
+}
+
+html.theme-light section:not(#hero) .text-zinc-500,
+html.theme-light footer .text-zinc-500 {
+  color: #71717a !important;
+}
+
+html.theme-light section:not(#hero) .text-amber-300,
+html.theme-light section:not(#hero) .text-amber-400 {
+  color: #b45309 !important;
+}
+
+html.theme-light section:not(#hero) .text-emerald-300,
+html.theme-light section:not(#hero) .text-emerald-400 {
+  color: #047857 !important;
+}
+
+/* Preserve white text on solid accent/dark buttons & dark photo overlays (high specificity) */
+html.theme-light section:not(#hero) .bg-brand-red,
+html.theme-light section:not(#hero) .bg-\[\#d93838\],
+html.theme-light section:not(#hero) .bg-red-600,
+html.theme-light section:not(#hero) .bg-emerald-600,
+html.theme-light section:not(#hero) .bg-black\/75,
+html.theme-light section:not(#hero) .bg-black\/70,
+html.theme-light section:not(#hero) .bg-black\/60,
+html.theme-light section:not(#hero) .bg-black\/80,
+html.theme-light section:not(#hero) .bg-brand-red *,
+html.theme-light section:not(#hero) .bg-\[\#d93838\] *,
+html.theme-light section:not(#hero) .bg-red-600 *,
+html.theme-light section:not(#hero) .bg-emerald-600 *,
+html.theme-light section:not(#hero) .bg-black\/75 *,
+html.theme-light section:not(#hero) .bg-black\/70 *,
+html.theme-light section:not(#hero) .bg-black\/60 *,
+html.theme-light section:not(#hero) .bg-black\/80 *,
+html.theme-light .bg-brand-red,
+html.theme-light .bg-\[\#d93838\],
+html.theme-light .bg-emerald-600 {
+  color: #ffffff !important;
+}
+
+/* Soft borders in light mode */
+html.theme-light section:not(#hero) .border-white\/5,
+html.theme-light section:not(#hero) .border-white\/10,
+html.theme-light section:not(#hero) .border-white\/15,
+html.theme-light footer .border-white\/5,
+html.theme-light footer .border-white\/10 {
+  border-color: rgba(24, 24, 27, 0.12) !important;
+}
+
+/* Inputs in light mode */
+html.theme-light section:not(#hero) input,
+html.theme-light section:not(#hero) textarea,
+html.theme-light section:not(#hero) select {
+  background-color: #ffffff !important;
+  color: #18181b !important;
+  border-color: rgba(24, 24, 27, 0.18) !important;
+}
+
+/* Scrolled Navbar in Light Mode */
+html.theme-light nav.nav-scrolled {
+  background-color: rgba(255, 255, 255, 0.94) !important;
+  border-bottom-color: rgba(24, 24, 27, 0.1) !important;
+}
+html.theme-light nav.nav-scrolled .nav-brand-title,
+html.theme-light nav.nav-scrolled .nav-link-item,
+html.theme-light nav.nav-scrolled .nav-action-outline {
+  color: #18181b !important;
+}
+html.theme-light nav.nav-scrolled .nav-action-outline {
+  border-color: rgba(24, 24, 27, 0.18) !important;
+}
+
 @media print {
   @page {
     margin: 10mm;
@@ -104,4 +319,3 @@ html {
     display: none !important;
   }
 }
-

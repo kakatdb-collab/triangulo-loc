@@ -29,8 +29,15 @@ import {
 import { jsPDF } from "jspdf";
 import { STUDIO_SPACES, EQUIPMENT_LIST } from "../data";
 import { StudioSpace, Equipment, Booking } from "../types";
+import {
+  CouponItem,
+  DEFAULT_COUPONS,
+  BookedSlotRecord,
+  isTimeSlotOccupied,
+  buildGoogleCalendarUrl,
+} from "../lib/couponsAndCalendar";
 import { 
-  db, auth, doc, setDoc, getDoc, deleteDoc, onSnapshot, collection, 
+  db, auth, doc, setDoc, getDoc, updateDoc, deleteDoc, onSnapshot, collection,
   onAuthStateChanged, FirebaseUser, handleFirestoreError, OperationType, 
   cleanFirestoreData, createUserWithEmailAndPassword, signInWithEmailAndPassword, sendPasswordResetEmail,
   query, where, getDocs
@@ -47,20 +54,21 @@ interface BookingSystemProps {
 export default function BookingSystem({ selectedSpaceId, setSelectedSpaceId }: BookingSystemProps) {
   // Simulator pricing states (synced with Firebase dynamically)
   const [dbHourlyRate, setDbHourlyRate] = useState<number>(100);
-  const [dbHalfDayRate, setDbHalfDayRate] = useState<number>(400);
+  const [dbHalfDayRate, setDbHalfDayRate] = useState<number>(350);
   const [dbFullDayRate, setDbFullDayRate] = useState<number>(700);
   const [dbEquipments, setDbEquipments] = useState<Equipment[]>(EQUIPMENT_LIST);
 
   useEffect(() => {
+    let hasEquipmentCollection = false;
     // Dynamic settings loader
     const settingsRef = doc(db, "settings", "simulator");
     const unsub = onSnapshot(settingsRef, (snap) => {
       if (snap.exists()) {
         const data = snap.data();
         setDbHourlyRate(data.hourlyRate || 100);
-        setDbHalfDayRate(data.halfDayRate || 400);
+        setDbHalfDayRate(data.halfDayRate || 350);
         setDbFullDayRate(data.fullDayRate || 700);
-        if (data.equipments && data.equipments.length > 0) {
+        if (!hasEquipmentCollection && data.equipments && data.equipments.length > 0) {
           setDbEquipments(data.equipments);
         }
       }
@@ -75,6 +83,7 @@ export default function BookingSystem({ selectedSpaceId, setSelectedSpaceId }: B
           list.push({ id: doc.id, ...doc.data() } as Equipment);
         });
         if (list.length > 0) {
+          hasEquipmentCollection = true;
           setDbEquipments(list);
         }
       }
@@ -92,7 +101,7 @@ export default function BookingSystem({ selectedSpaceId, setSelectedSpaceId }: B
   const [selectedTimeSlot, setSelectedTimeSlot] = useState<string>("");
   const [durationHours, setDurationHours] = useState<number>(1); // Default 1 hour
 
-  // Calculate formatted slot range e.g. "09:00 às 13:00"
+  // Calculate formatted slot range e.g. "09:00 às 13:00" (capped at 22:00 closing time)
   const calculateSlotRange = (startTime: string, hours: number) => {
     if (!startTime) return "";
     const [hStr, mStr] = startTime.split(":");
@@ -102,16 +111,19 @@ export default function BookingSystem({ selectedSpaceId, setSelectedSpaceId }: B
     if (isNaN(startH)) return startTime;
 
     const totalStartMin = startH * 60 + (isNaN(startM) ? 0 : startM);
-    const totalEndMin = (totalStartMin + hours * 60) % (24 * 60);
+    const rawEndMin = totalStartMin + hours * 60;
+    const cappedEndMin = Math.min(rawEndMin, 22 * 60);
 
-    const endH = Math.floor(totalEndMin / 60);
-    const endM = totalEndMin % 60;
+    const endH = Math.floor(cappedEndMin / 60);
+    const endM = cappedEndMin % 60;
 
     const pad = (n: number) => n.toString().padStart(2, "0");
     const formattedStart = `${pad(startH)}:${pad(startM)}`;
     const formattedEnd = `${pad(endH)}:${pad(endM)}`;
 
-    return `${formattedStart} às ${formattedEnd}`;
+    return rawEndMin > 22 * 60
+      ? `${formattedStart} às ${formattedEnd} (limite 22:00)`
+      : `${formattedStart} às ${formattedEnd}`;
   };
 
   useEffect(() => {
@@ -147,6 +159,53 @@ export default function BookingSystem({ selectedSpaceId, setSelectedSpaceId }: B
   // System states
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [submittedBooking, setSubmittedBooking] = useState<Booking | null>(null);
+  const [showPunctualityAlert, setShowPunctualityAlert] = useState<boolean>(false);
+
+  // Real-time public booked slots & discount coupons
+  const [bookedSlots, setBookedSlots] = useState<BookedSlotRecord[]>([]);
+  const [availableCoupons, setAvailableCoupons] = useState<CouponItem[]>(DEFAULT_COUPONS);
+  const [couponInput, setCouponInput] = useState<string>("");
+  const [appliedCoupon, setAppliedCoupon] = useState<CouponItem | null>(null);
+  const [couponMessage, setCouponMessage] = useState<string>("");
+
+  useEffect(() => {
+    const unsubSlots = onSnapshot(
+      collection(db, "booked_slots"),
+      (snap) => {
+        const slots: BookedSlotRecord[] = [];
+        snap.forEach((d) => {
+          const data = d.data() as any;
+          slots.push({
+            id: d.id,
+            date: data.date || "",
+            timeSlot: data.timeSlot || "",
+            spaceId: data.spaceId,
+            status: data.status,
+          });
+        });
+        setBookedSlots(slots);
+      },
+      () => {}
+    );
+
+    const unsubCoupons = onSnapshot(
+      doc(db, "site_settings", "coupons"),
+      (snap) => {
+        if (snap.exists()) {
+          const data = snap.data();
+          if (Array.isArray(data.items) && data.items.length > 0) {
+            setAvailableCoupons(data.items);
+          }
+        }
+      },
+      () => {}
+    );
+
+    return () => {
+      unsubSlots();
+      unsubCoupons();
+    };
+  }, []);
   const [localBookings, setLocalBookings] = useState<Booking[]>([]);
   const [phoneError, setPhoneError] = useState("");
   const [emailError, setEmailError] = useState("");
@@ -251,16 +310,14 @@ export default function BookingSystem({ selectedSpaceId, setSelectedSpaceId }: B
           setLoadingBookings(false);
         });
       } else {
-        unsubBookings = onSnapshot(collection(db, "bookings"), (snap) => {
+        const myBookingsQuery = query(
+          collection(db, "bookings"),
+          where("userId", "==", user.uid)
+        );
+        unsubBookings = onSnapshot(myBookingsQuery, (snap) => {
           const list: Booking[] = [];
           snap.forEach((doc) => {
-            const data = doc.data() as Booking;
-            if (
-              data.userId === user.uid ||
-              (userEmail && data.clientEmail?.toLowerCase() === userEmail)
-            ) {
-              list.push({ id: doc.id, ...data });
-            }
+            list.push({ id: doc.id, ...(doc.data() as Booking) });
           });
           list.sort((a, b) => (b.createdAt || "").localeCompare(a.createdAt || ""));
           setActiveBookings(list);
@@ -496,7 +553,7 @@ export default function BookingSystem({ selectedSpaceId, setSelectedSpaceId }: B
       // PDF branding line
       doc.setFontSize(8);
       doc.setTextColor(160, 160, 160);
-      doc.text("Triangulo Co-working & Studio Fotocentrando - Sao Paulo", 105, 275, { align: "center" });
+      doc.text("Triângulo Estúdio & Coworking - Centro de São Paulo", 105, 275, { align: "center" });
 
       if (!autoSend) {
         doc.save(`Reserva_Triangulo_Ref_${booking.id}.pdf`);
@@ -551,7 +608,7 @@ export default function BookingSystem({ selectedSpaceId, setSelectedSpaceId }: B
     return 0;
   };
 
-  // Pricing math calculator
+  // Pricing math calculator (with progressive package discount + promotional coupon)
   const calculatePricing = () => {
     const discount = getDiscount(durationHours);
     const spaceCost = (dbHourlyRate * durationHours) - discount;
@@ -562,11 +619,37 @@ export default function BookingSystem({ selectedSpaceId, setSelectedSpaceId }: B
       return sum + (eq ? eq.price : 0);
     }, 0);
 
+    const subtotal = spaceCost + equipCost;
+    let couponDiscount = 0;
+    if (appliedCoupon && appliedCoupon.active) {
+      couponDiscount = appliedCoupon.type === "percent"
+        ? Math.round((subtotal * appliedCoupon.value) / 100)
+        : Math.min(appliedCoupon.value, subtotal);
+    }
+
     return {
       space: spaceCost,
       equipment: equipCost,
-      total: spaceCost + equipCost
+      couponDiscount,
+      total: Math.max(0, subtotal - couponDiscount)
     };
+  };
+
+  const handleApplyCoupon = () => {
+    const code = couponInput.trim().toUpperCase();
+    if (!code) {
+      setAppliedCoupon(null);
+      setCouponMessage("");
+      return;
+    }
+    const found = availableCoupons.find((c) => c.code.toUpperCase() === code && c.active);
+    if (found) {
+      setAppliedCoupon(found);
+      setCouponMessage(`✅ Cupom ${found.code} aplicado: ${found.label}`);
+    } else {
+      setAppliedCoupon(null);
+      setCouponMessage("❌ Cupom inválido ou expirado.");
+    }
   };
 
   const pricing = calculatePricing();
@@ -734,8 +817,20 @@ export default function BookingSystem({ selectedSpaceId, setSelectedSpaceId }: B
       const updated = [newBooking, ...localBookings];
       saveBookingsToLocal(updated);
 
-      // 2. Save to Firestore
+      // 2. Save to Firestore + publish non-PII slot lock to booked_slots
       await setDoc(doc(db, "bookings", code), cleanFirestoreData({ ...newBooking }), { merge: true });
+      try {
+        await setDoc(doc(db, "booked_slots", code), cleanFirestoreData({
+          bookingId: code,
+          date: selectedDate,
+          timeSlot: selectedTimeSlot,
+          spaceId: currentSpace.id,
+          status: "Simulada",
+          createdAt: new Date().toISOString(),
+        }), { merge: true });
+      } catch {
+        // Non-blocking if slot lock fails
+      }
 
       // Save or update User doc in Firestore
       await setDoc(doc(db, "users", userId), cleanFirestoreData({
@@ -755,15 +850,21 @@ export default function BookingSystem({ selectedSpaceId, setSelectedSpaceId }: B
       // 3. Generate PDF client-side
       const pdfBase64 = generatePDFOfBooking(newBooking, true);
 
-      // 4. Trigger welcome & confirmation emails
+      // 4. Trigger welcome & confirmation emails (always notifies admin on every new booking)
+      const idToken = await auth.currentUser?.getIdToken(true).catch(() => undefined);
+      const authHeaders: Record<string, string> = {
+        "Content-Type": "application/json",
+        ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
+      };
+
       try {
         await fetch("/api/send-welcome-email", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: authHeaders,
           body: JSON.stringify({
-            clientEmail: newBooking.clientEmail,
-            clientName: newBooking.clientName,
-            clientPhone: newBooking.clientPhone
+            email: newBooking.clientEmail,
+            name: newBooking.clientName,
+            phone: newBooking.clientPhone
           })
         });
       } catch (err) {
@@ -771,9 +872,9 @@ export default function BookingSystem({ selectedSpaceId, setSelectedSpaceId }: B
       }
 
       try {
-        await fetch("/api/send-booking-email", {
+        const emailRes = await fetch("/api/send-booking-email", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: authHeaders,
           body: JSON.stringify({
             clientEmail: newBooking.clientEmail,
             clientName: newBooking.clientName,
@@ -782,17 +883,38 @@ export default function BookingSystem({ selectedSpaceId, setSelectedSpaceId }: B
             spaceName: newBooking.spaceName,
             date: newBooking.date,
             timeSlot: newBooking.timeSlot,
+            durationHours: newBooking.durationHours,
+            discountAmount: getDiscount(durationHours),
             totalPrice: newBooking.totalPrice,
             depositPaid: false,
             status: "Simulada",
             pdfBase64: pdfBase64
           }),
         });
+        if (!emailRes.ok) {
+          console.warn("Booking notification email returned non-200:", emailRes.status);
+        }
       } catch (err) {
         console.error("Email notification dispatch error:", err);
       }
 
+      // 5. Automatically evaluate "Indique e Ganhe" & "Fidelidade 10h" rewards (sends emails to user + admin)
+      try {
+        await fetch("/api/promotions/process-booking-rewards", {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({
+            bookingId: newBooking.id,
+            clientName: newBooking.clientName,
+            durationHours: newBooking.durationHours,
+          }),
+        });
+      } catch (err) {
+        console.warn("Promotion rewards trigger deferred:", err);
+      }
+
       setSubmittedBooking(newBooking);
+      setShowPunctualityAlert(true);
       setIsSubmitting(false);
 
       // Clean inputs
@@ -992,16 +1114,31 @@ export default function BookingSystem({ selectedSpaceId, setSelectedSpaceId }: B
       saveBookingsToLocal(filtered);
 
       try {
-        await deleteDoc(doc(db, "bookings", id));
+        if (userRole === 'admin') {
+          await deleteDoc(doc(db, "bookings", id));
+          await deleteDoc(doc(db, "booked_slots", id)).catch(() => {});
+        } else {
+          await updateDoc(doc(db, "bookings", id), {
+            status: "Cancelada",
+            updatedAt: new Date().toISOString()
+          });
+          await updateDoc(doc(db, "booked_slots", id), {
+            status: "Cancelada"
+          }).catch(() => {});
+        }
       } catch (err) {
-        console.error("Erro ao excluir reserva no Firestore:", err);
+        console.error("Erro ao cancelar reserva no Firestore:", err);
       }
 
       if (bookingToCancel) {
         try {
+          const idToken = await auth.currentUser?.getIdToken().catch(() => undefined);
           await fetch('/api/send-cancelled-booking-email', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: {
+              'Content-Type': 'application/json',
+              ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
+            },
             body: JSON.stringify({
               bookingId: bookingToCancel.id,
               clientName: bookingToCancel.clientName,
@@ -1023,7 +1160,7 @@ export default function BookingSystem({ selectedSpaceId, setSelectedSpaceId }: B
   };
 
   return (
-    <section id="reservar" className="py-24 bg-stone-950 text-white relative">
+    <section id="reservar" className="py-24 bg-stone-950 text-white relative scroll-mt-24">
       <div className="absolute inset-0 bg-radial-at-b from-brand-red/5 to-transparent pointer-events-none" />
       
       <div className="max-w-7xl mx-auto px-6">
@@ -1184,7 +1321,7 @@ export default function BookingSystem({ selectedSpaceId, setSelectedSpaceId }: B
                             {equip.name}
                           </span>
                           <span className="font-mono text-xs font-bold text-zinc-300 whitespace-nowrap">
-                            RSL {equip.price}
+                            R$ {equip.price}
                           </span>
                         </div>
                         <p className="text-[10px] text-zinc-500 font-light mt-1 leading-snug">
@@ -1250,19 +1387,33 @@ export default function BookingSystem({ selectedSpaceId, setSelectedSpaceId }: B
                     <span className="text-[10px] font-mono text-zinc-500">ou selecione um atalho rápido:</span>
                   </div>
 
-                  {/* Quick Start Time Chips */}
+                  {/* Quick Start Time Chips with Real-Time Availability */}
+                  <div className="flex items-center justify-between text-[10px] font-mono text-zinc-400 pt-1">
+                    <span>Grade de disponibilidade {selectedDate ? `para ${selectedDate}` : "(selecione uma data)"}:</span>
+                    <span className="flex items-center gap-3">
+                      <span className="flex items-center gap-1"><span className="w-2 h-2 rounded-full bg-emerald-400 inline-block" /> Livre</span>
+                      <span className="flex items-center gap-1"><span className="w-2 h-2 rounded-full bg-red-500/70 inline-block" /> Ocupado</span>
+                    </span>
+                  </div>
                   <div className="flex flex-wrap gap-1.5 pt-1">
                     {quickStartTimes.map((time) => {
                       const isActive = selectedStartTime === time;
+                      const occupied = selectedDate
+                        ? isTimeSlotOccupied(selectedDate, time, durationHours, bookedSlots)
+                        : false;
                       return (
                         <button
                           type="button"
                           key={time}
+                          disabled={occupied}
                           onClick={() => setSelectedStartTime(time)}
-                          className={`py-1.5 px-2.5 font-mono text-[11px] rounded border transition-all cursor-pointer ${
-                            isActive
-                              ? "bg-brand-red border-brand-red text-white font-bold shadow-sm shadow-brand-red/30"
-                              : "bg-stone-900 border-white/10 text-zinc-300 hover:text-white hover:border-white/30"
+                          title={occupied ? "Horário já reservado nesta data" : `Selecionar início às ${time}`}
+                          className={`py-1.5 px-2.5 font-mono text-[11px] rounded border transition-all ${
+                            occupied
+                              ? "bg-red-950/40 border-red-500/20 text-red-400/60 line-through cursor-not-allowed"
+                              : isActive
+                              ? "bg-brand-red border-brand-red text-white font-bold shadow-sm shadow-brand-red/30 cursor-pointer"
+                              : "bg-stone-900 border-emerald-500/20 text-zinc-200 hover:text-white hover:border-emerald-400/60 cursor-pointer"
                           }`}
                         >
                           {time}
@@ -1543,41 +1694,82 @@ export default function BookingSystem({ selectedSpaceId, setSelectedSpaceId }: B
                     <span className="text-sm font-bold text-white block">
                       {currentSpace.name}
                     </span>
-                    <span className="text-[10px] text-zinc-400 font-mono">
+                    <span className="text-[10px] text-zinc-400 font-mono tabular-nums">
                       Período de locação: {durationHours}h
                     </span>
                   </div>
-                  <div className="text-right font-mono text-xs text-white font-bold">
-                    R$ {pricing.space}
+                  <div className="text-right font-mono tabular-nums text-xs text-white font-bold">
+                    {getDiscount(durationHours) > 0 && (
+                      <span className="text-[10px] text-zinc-500 line-through block font-normal">
+                        De R$ {durationHours * dbHourlyRate},00
+                      </span>
+                    )}
+                    <span>R$ {pricing.space},00</span>
                   </div>
                 </div>
 
                 {/* Display discount tags if preset triggered */}
                 {getDiscount(durationHours) > 0 && (
-                  <div className="text-[10px] font-mono text-emerald-500 bg-emerald-500/10 border border-emerald-500/20 p-2 rounded flex items-center justify-between">
-                    <span>✓ Desconto Progressivo Ativo:</span>
-                    <span className="font-bold">- R$ {getDiscount(durationHours)},00</span>
+                  <div className="text-[10px] font-mono tabular-nums text-emerald-400 bg-emerald-500/10 border border-emerald-500/30 p-2.5 rounded flex items-center justify-between gap-2">
+                    <span>
+                      ✓ Desconto {durationHours === 4 ? "Pacote 4h (Meio Período)" : "Progressivo"} aplicado:
+                    </span>
+                    <span className="font-bold shrink-0">- R$ {getDiscount(durationHours)},00</span>
                   </div>
                 )}
 
                 {/* Equipment add-ons listing and tally */}
                 {selectedEquipIds.length > 0 && (
                   <div className="bg-stone-950 p-3 rounded-sm border border-white/5 space-y-2">
-                    <span className="text-[10px] font-mono text-[#d93838] uppercase block font-semibold">
+                    <span className="text-[10px] font-mono tabular-nums text-[#d93838] uppercase block font-semibold">
                       Hardware Adicionado ({selectedEquipIds.length})
                     </span>
                     {selectedEquipIds.map(id => {
                       const eq = dbEquipments.find(item => item.id === id);
                       if (!eq) return null;
                       return (
-                        <div key={id} className="flex justify-between text-[11px] text-zinc-400 font-mono font-light">
+                        <div key={id} className="flex justify-between text-[11px] text-zinc-400 font-mono tabular-nums font-light">
                           <span className="truncate pr-4">↳ {eq.name}</span>
-                          <span className="text-zinc-300 font-bold shrink-0">RSL {eq.price}</span>
+                          <span className="text-zinc-300 font-bold shrink-0">R$ {eq.price}</span>
                         </div>
                       );
                     })}
                   </div>
                 )}
+
+                {/* Promotional Coupon Input */}
+                <div className="border-t border-white/5 pt-4 space-y-2">
+                  <label className="text-[10px] font-mono text-zinc-400 uppercase tracking-widest block">
+                    Cupom de Desconto
+                  </label>
+                  <div className="flex gap-1.5">
+                    <input
+                      type="text"
+                      value={couponInput}
+                      onChange={(e) => setCouponInput(e.target.value.toUpperCase())}
+                      placeholder="Ex: PRIMEIRALOCACAO"
+                      className="flex-1 bg-stone-950 border border-white/10 rounded px-2.5 py-1.5 text-xs font-mono text-white uppercase placeholder:normal-case placeholder:text-zinc-600 focus:outline-none focus:border-brand-red"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleApplyCoupon}
+                      className="bg-stone-800 hover:bg-stone-700 text-white font-mono text-[10px] uppercase px-3 py-1.5 rounded border border-white/10 cursor-pointer transition-colors"
+                    >
+                      Aplicar
+                    </button>
+                  </div>
+                  {couponMessage && (
+                    <p className={`text-[10px] font-mono ${appliedCoupon ? "text-emerald-400" : "text-red-400"}`}>
+                      {couponMessage}
+                    </p>
+                  )}
+                  {pricing.couponDiscount > 0 && appliedCoupon && (
+                    <div className="text-[10px] font-mono tabular-nums text-emerald-400 bg-emerald-500/10 border border-emerald-500/30 p-2 rounded flex items-center justify-between">
+                      <span>Cupom {appliedCoupon.code}:</span>
+                      <span className="font-bold">- R$ {pricing.couponDiscount},00</span>
+                    </div>
+                  )}
+                </div>
 
                 {/* Subtotals & Taxes */}
                 <div className="border-t border-white/5 pt-4 space-y-2">
@@ -1585,7 +1777,7 @@ export default function BookingSystem({ selectedSpaceId, setSelectedSpaceId }: B
                     <span>Setup de Entrada:</span>
                     <span className="text-emerald-500">Incluso</span>
                   </div>
-                  <div className="flex justify-between text-xs text-zinc-500 font-mono">
+                  <div className="flex justify-between text-xs text-zinc-500 font-mono tabular-nums">
                     <span>Equipamentos:</span>
                     <span>R$ {pricing.equipment}</span>
                   </div>
@@ -1602,7 +1794,7 @@ export default function BookingSystem({ selectedSpaceId, setSelectedSpaceId }: B
                     </span>
                   </div>
                   <div className="text-right">
-                    <span className="text-2xl sm:text-3xl font-mono font-black text-white block leading-none">
+                    <span className="text-2xl sm:text-3xl font-mono tabular-nums font-black text-white block leading-none">
                       R$ {pricing.total}
                     </span>
                   </div>
@@ -1616,7 +1808,7 @@ export default function BookingSystem({ selectedSpaceId, setSelectedSpaceId }: B
                   type="submit"
                   form="booking-form"
                   disabled={isSubmitting}
-                  className={`w-full font-mono text-xs uppercase tracking-widest font-bold py-4 rounded-sm transition-all duration-300 flex items-center justify-center gap-2 cursor-pointer active:scale-98 text-white ${
+                  className={`btn-shimmer w-full font-mono text-xs uppercase tracking-widest font-bold py-4 rounded-sm transition-all duration-300 flex items-center justify-center gap-2 cursor-pointer active:scale-98 text-white ${
                     isSubmitting 
                       ? "bg-stone-800 border border-white/10" 
                       : "bg-[#d93838] hover:bg-red-700 shadow-lg shadow-[#d93838]/10"
@@ -1756,9 +1948,72 @@ export default function BookingSystem({ selectedSpaceId, setSelectedSpaceId }: B
 
       </div>
 
-      {/* Dynamic Success Dialog Modal */}
+      {/* Dynamic Success Dialog Modal + Mandatory Punctuality Alert Popup */}
       <AnimatePresence>
-        {submittedBooking && (
+        {submittedBooking && showPunctualityAlert && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            className="fixed inset-0 bg-black/95 backdrop-blur-md z-[60] flex items-center justify-center p-4"
+            role="alertdialog"
+            aria-modal="true"
+            aria-labelledby="punctuality-alert-title"
+          >
+            <motion.div
+              initial={{ scale: 0.94, y: 12 }}
+              animate={{ scale: 1, y: 0 }}
+              exit={{ scale: 0.94, y: 12 }}
+              className="bg-stone-950 border-2 border-brand-red p-6 sm:p-8 rounded-xl max-w-md w-full text-center shadow-2xl space-y-5"
+            >
+              <div className="w-14 h-14 rounded-full bg-brand-red/20 border border-brand-red/50 text-brand-red flex items-center justify-center mx-auto">
+                <Clock size={28} />
+              </div>
+
+              <div className="space-y-2">
+                <span className="font-mono text-[10px] uppercase tracking-[0.2em] text-brand-red font-bold block">
+                  Aviso Importante do Agendamento
+                </span>
+                <h3 id="punctuality-alert-title" className="font-display font-black text-xl sm:text-2xl text-white uppercase">
+                  Atenção ao Horário Agendado
+                </h3>
+              </div>
+
+              <div className="bg-red-950/50 border border-brand-red/50 rounded-lg p-4 text-left space-y-2">
+                <p className="text-xs sm:text-sm text-white font-semibold leading-relaxed">
+                  O horário da sua locação conta rigorosamente a partir do horário agendado ({submittedBooking.timeSlot}).
+                </p>
+                <p className="text-xs text-red-200 leading-relaxed">
+                  Atrasos na chegada do cliente, modelos ou equipe <strong>não serão descontados nem compensados</strong> ao final do período contratado.
+                </p>
+              </div>
+
+              <div className="bg-amber-950/35 border border-amber-500/40 rounded-lg p-3.5 text-left space-y-1.5">
+                <p className="text-[11px] font-mono font-bold uppercase text-amber-300">
+                  Regra de Remarcação & Cancelamento
+                </p>
+                <p className="text-xs text-zinc-200 leading-relaxed">
+                  • <strong>Remarcação:</strong> somente com <strong>48h de antecedência</strong> (abaixo de 48h perde-se o valor da reserva) e dentro de até <strong>30 dias</strong>.<br />
+                  • <strong>Cancelamento:</strong> não há restituição do valor da reserva — o valor fica como <strong>saldo por 30 dias</strong>.
+                </p>
+              </div>
+
+              <p className="text-[11px] text-zinc-400">
+                Recomendamos chegar com 10 minutos de antecedência para aproveitar 100% da sua sessão.
+              </p>
+
+              <button
+                type="button"
+                onClick={() => setShowPunctualityAlert(false)}
+                className="w-full bg-brand-red hover:bg-red-600 text-white font-mono text-xs uppercase tracking-widest py-3.5 rounded-lg font-bold transition-colors cursor-pointer shadow-lg"
+              >
+                Entendi e Estou Ciente — Ver Resumo
+              </button>
+            </motion.div>
+          </motion.div>
+        )}
+
+        {submittedBooking && !showPunctualityAlert && (
           <motion.div
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
@@ -1803,8 +2058,13 @@ export default function BookingSystem({ selectedSpaceId, setSelectedSpaceId }: B
                     <span className="text-stone-300 block">{submittedBooking.timeSlot}</span>
                   </div>
                   <div className="text-right">
-                    <span className="text-zinc-500 uppercase text-[9px] block">Total Bruto</span>
-                    <span className="text-sm text-emerald-500 font-bold block">R$ {submittedBooking.totalPrice}</span>
+                    <span className="text-zinc-500 uppercase text-[9px] block">Total com Desconto</span>
+                    {getDiscount(durationHours) > 0 && (
+                      <span className="text-[10px] text-emerald-400 block">
+                        Economia de R$ {getDiscount(durationHours)},00 aplicada
+                      </span>
+                    )}
+                    <span className="text-sm text-emerald-500 font-bold block">R$ {submittedBooking.totalPrice},00</span>
                   </div>
                 </div>
               </div>
@@ -1856,10 +2116,11 @@ export default function BookingSystem({ selectedSpaceId, setSelectedSpaceId }: B
                         body: JSON.stringify({
                           bookingId: booking.id,
                           amount: 100,
+                          hours: durationHours,
+                          discountAmount: getDiscount(durationHours),
                           clientName: booking.clientName,
                           clientEmail: booking.clientEmail,
-                          clientPhone: booking.clientPhone,
-                          customHandle: "daluz_jef"
+                          clientPhone: booking.clientPhone
                         })
                       });
                       const data = await res.json();
@@ -1892,6 +2153,17 @@ export default function BookingSystem({ selectedSpaceId, setSelectedSpaceId }: B
                   <FileText size={13} />
                   Baixar PDF Recibo
                 </button>
+              </div>
+              <div className="mt-2">
+                <a
+                  href={buildGoogleCalendarUrl(submittedBooking)}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="w-full flex items-center justify-center gap-1.5 bg-stone-900 hover:bg-stone-800 text-sky-300 border border-sky-500/30 font-mono text-[10px] uppercase tracking-widest py-2.5 rounded-sm transition-colors"
+                >
+                  <CalIcon size={13} />
+                  Adicionar ao Google Agenda
+                </a>
               </div>
 
             </motion.div>
@@ -2169,6 +2441,21 @@ export default function BookingSystem({ selectedSpaceId, setSelectedSpaceId }: B
                   <p>7.2. O LOCATÁRIO é o único responsável civil e penalmente por todos os atos praticados por ele, por seus clientes, colaboradores, assistentes e qualquer pessoa por ele convidada ao Espaço durante o período de locação.</p>
                   <p>7.3. Em caso de acidente, dano material ou imaterial, ou qualquer sinistro ocorrido durante o período de locação, o LOCATÁRIO se responsabiliza integralmente pelo ressarcimento, isentando o LOCADOR de qualquer ônus.</p>
                   <p>7.4. O LOCADOR não se responsabiliza pela guarda de pertences, equipamentos ou materiais do LOCATÁRIO ou de seus clientes deixados no Espaço antes, durante ou após o período de locação.</p>
+                </div>
+
+                <div className="space-y-2 bg-red-950/35 border border-brand-red/60 rounded-lg p-4">
+                  <h6 className="font-display font-bold text-xs text-brand-red uppercase border-l-2 border-[#d93838] pl-2">
+                    CLÁUSULA OITAVA – DA REMARCAÇÃO (48H / 30 DIAS) E CANCELAMENTO (SALDO 30 DIAS)
+                  </h6>
+                  <p className="text-white">
+                    8.1. <strong>Remarcação com antecedência mínima de 48 horas:</strong> A remarcação de qualquer agendamento só poderá ser feita com <strong>pelo menos 48 (quarenta e oito) horas de antecedência</strong> da data e horário reservados. Solicitações com menos de 48 horas implicam na <strong>perda do valor pago na reserva (sinal)</strong>.
+                  </p>
+                  <p className="text-white">
+                    8.2. <strong>Prazo máximo de 30 dias para remarcação:</strong> Estando dentro do prazo de 48 horas, a nova data deverá ser remarcada e utilizada dentro de um período máximo de <strong>30 (trinta) dias corridos</strong>.
+                  </p>
+                  <p className="text-white">
+                    8.3. <strong>Cancelamento sem restituição (Saldo por 30 dias):</strong> Em caso de cancelamento de data, <strong>não há restituição/estorno do valor da reserva</strong>; o valor pago fica disponível como <strong>saldo/crédito pelo período de 30 (trinta) dias corridos</strong> para reagendamento no estúdio (desde que comunicado com no mínimo 48 horas de antecedência).
+                  </p>
                 </div>
 
                 <div className="space-y-2">
