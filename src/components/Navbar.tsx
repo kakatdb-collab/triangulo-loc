@@ -93,8 +93,8 @@ export default function Navbar() {
     <nav
       className={`fixed top-0 left-0 w-full z-50 transition-all duration-300 ${
         isScrolled
-          ? "nav-scrolled bg-stone-900/90 backdrop-blur-md border-b border-white/5 py-4 shadow-lg shadow-black/20"
-          : "bg-gradient-to-b from-black/80 to-transparent py-6"
+          ? "nav-scrolled bg-stone-900/95 backdrop-blur-md border-b border-white/5 pt-[calc(env(safe-area-inset-top)+0.75rem)] pb-3.5 shadow-lg shadow-black/20"
+          : "bg-gradient-to-b from-stone-950/95 via-black/75 to-transparent pt-[calc(env(safe-area-inset-top)+1rem)] pb-4"
       }`}
     >
       <div className="max-w-7xl mx-auto px-4 lg:px-6 flex items-center justify-between gap-4">
@@ -186,13 +186,22 @@ export default function Navbar() {
           </button>
         </div>
 
-        {/* Mobile Controls (Theme Toggle + Menu) */}
-        <div className="flex lg:hidden items-center gap-2">
+        {/* Mobile Controls (Painel + Theme Toggle + Menu — 44px Apple HIG tap targets) */}
+        <div className="flex lg:hidden items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => window.dispatchEvent(new CustomEvent("open-customer-panel"))}
+            aria-label={loggedInUser ? "Abrir painel da conta" : "Entrar ou abrir painel"}
+            className="nav-action-outline flex items-center justify-center min-w-[42px] min-h-[42px] px-2.5 gap-1.5 bg-stone-900/80 text-white hover:text-brand-red border border-white/15 rounded-md transition-colors cursor-pointer active:scale-95"
+          >
+            <User size={17} aria-hidden="true" />
+            <span className="font-mono text-[10px] uppercase tracking-wider hidden xs:inline">Painel</span>
+          </button>
           <button
             type="button"
             onClick={toggleTheme}
             aria-label={theme === "dark" ? "Ativar tema claro" : "Ativar tema escuro"}
-            className="nav-action-outline text-white hover:text-brand-red border border-white/15 rounded p-1.5 transition-colors cursor-pointer"
+            className="nav-action-outline flex items-center justify-center min-w-[42px] min-h-[42px] bg-stone-900/80 text-white hover:text-brand-red border border-white/15 rounded-md transition-colors cursor-pointer active:scale-95"
           >
             {theme === "dark" ? <Sun size={18} aria-hidden="true" /> : <Moon size={18} aria-hidden="true" />}
           </button>
@@ -201,7 +210,7 @@ export default function Navbar() {
             onClick={() => setMobileMenuOpen(!mobileMenuOpen)}
             aria-label={mobileMenuOpen ? "Fechar menu de navegação" : "Abrir menu de navegação"}
             aria-expanded={mobileMenuOpen}
-            className="nav-brand-title text-white hover:text-brand-red transition-colors focus:outline-none p-1 cursor-pointer"
+            className="nav-brand-title flex items-center justify-center min-w-[44px] min-h-[44px] bg-stone-900/85 text-white hover:text-brand-red border border-white/20 rounded-md transition-colors focus:outline-none cursor-pointer active:scale-95"
           >
             {mobileMenuOpen ? <X size={24} /> : <Menu size={24} />}
           </button>
@@ -210,7 +219,7 @@ export default function Navbar() {
 
       {/* Mobile Menu Dropdown */}
       {mobileMenuOpen && (
-        <div className="lg:hidden absolute top-full left-0 w-full bg-stone-900 border-b border-white/5 shadow-2xl py-6 animate-fade-in">
+        <div className="lg:hidden absolute top-full left-0 w-full max-h-[calc(100dvh-5rem-env(safe-area-inset-top))] overflow-y-auto bg-stone-900/98 backdrop-blur-md border-b border-white/10 shadow-2xl pt-5 pb-[max(1.75rem,env(safe-area-inset-bottom))] animate-fade-in">
           <ul className="flex flex-col gap-4 px-6 mb-6">
             {menuItems.map((item) => (
               <li key={item.id}>

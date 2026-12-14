@@ -4,7 +4,7 @@
  * app icon badge updates (iOS 16.4+), and deep-linking into /admin tabs.
  */
 
-const CACHE_NAME = 'triangulo-estudio-pwa-v4';
+const CACHE_NAME = 'triangulo-estudio-pwa-v5';
 const STATIC_ASSETS = [
   '/',
   '/index.html',

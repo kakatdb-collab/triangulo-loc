@@ -2723,12 +2723,12 @@ export default function CustomerPanel({
             className={cn(
               "z-50 flex flex-col bg-stone-950 text-left overflow-hidden transition-all duration-300",
               standaloneAppMode || isFullScreen
-                ? "fixed inset-0 w-full h-[100dvh] border-none pt-[env(safe-area-inset-top)]"
+                ? "fixed inset-0 w-full h-[100dvh] border-none"
                 : "fixed right-0 top-0 bottom-0 ml-auto w-full max-w-5xl border-l border-white/10 shadow-2xl"
             )}
           >
-            {/* Header */}
-            <div className="p-4 sm:p-6 border-b border-white/10 flex items-center justify-between bg-stone-900 shrink-0">
+            {/* Header (with iOS Dynamic Island safe-area clearance in all modes) */}
+            <div className="px-4 pb-4 pt-[calc(env(safe-area-inset-top)+0.9rem)] sm:px-6 sm:pb-5 sm:pt-[calc(env(safe-area-inset-top)+1.25rem)] border-b border-white/10 flex items-center justify-between gap-2 bg-stone-900 shrink-0">
               <div className="flex items-center gap-3">
                 <div className="w-9 h-9 rounded bg-[#d93838]/10 border border-[#d93838]/30 flex items-center justify-center text-[#d93838]">
                   <User size={18} />
@@ -2794,7 +2794,7 @@ export default function CustomerPanel({
                 <button
                   onClick={onClose}
                   aria-label="Fechar painel"
-                  className="text-zinc-400 hover:text-white p-2 rounded hover:bg-white/5 transition-colors cursor-pointer"
+                  className="text-zinc-300 hover:text-white min-w-[40px] min-h-[40px] flex items-center justify-center rounded-md border border-white/10 bg-stone-950/60 hover:bg-white/10 transition-colors cursor-pointer shrink-0"
                 >
                   <X size={20} strokeWidth={1.75} aria-hidden="true" />
                 </button>

@@ -17,7 +17,7 @@ export default function ScrollProgressBar() {
     <motion.div
       aria-hidden="true"
       style={{ scaleX }}
-      className="fixed top-0 left-0 right-0 h-[2.5px] bg-gradient-to-r from-brand-red via-red-500 to-amber-400 origin-left z-[60] pointer-events-none motion-reduce:hidden"
+      className="fixed top-[env(safe-area-inset-top)] left-0 right-0 h-[2.5px] bg-gradient-to-r from-brand-red via-red-500 to-amber-400 origin-left z-[60] pointer-events-none motion-reduce:hidden"
     />
   );
 }
