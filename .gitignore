@@ -10,3 +10,4 @@ backups/
 uploads/
 .vapid-keys.json
 .push-subs.json
+.whatsapp-alerts.json

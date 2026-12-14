@@ -4,7 +4,19 @@
  */
 
 import { useEffect, useState } from "react";
-import { Bell, BellOff, Smartphone, Send, CheckCircle2, Share, Copy, Check } from "lucide-react";
+import {
+  Bell,
+  BellOff,
+  Smartphone,
+  Send,
+  CheckCircle2,
+  Share,
+  Copy,
+  Check,
+  MessageSquare,
+  Save,
+  ExternalLink,
+} from "lucide-react";
 import { auth } from "../lib/firebase";
 import {
   isIOSDevice,
@@ -23,6 +35,24 @@ export default function AdminPushBanner() {
   const [copiedLink, setCopiedLink] = useState<boolean>(false);
   const [showIosGuide, setShowIosGuide] = useState<boolean>(false);
 
+  // Unified WhatsApp Admin Alerts state (CallMeBot | Evolution API | Z-API)
+  const [showWaPanel, setShowWaPanel] = useState<boolean>(false);
+  const [waEnabled, setWaEnabled] = useState<boolean>(false);
+  const [waProvider, setWaProvider] = useState<"callmebot" | "evolution" | "zapi">("callmebot");
+  const [waAdminPhone, setWaAdminPhone] = useState<string>("5511960623320");
+  const [waCallmebotKey, setWaCallmebotKey] = useState<string>("");
+  const [waHasCallmebotKey, setWaHasCallmebotKey] = useState<boolean>(false);
+  const [waEvolutionUrl, setWaEvolutionUrl] = useState<string>("");
+  const [waEvolutionInstance, setWaEvolutionInstance] = useState<string>("");
+  const [waEvolutionKey, setWaEvolutionKey] = useState<string>("");
+  const [waHasEvolutionKey, setWaHasEvolutionKey] = useState<boolean>(false);
+  const [waZapiInstanceId, setWaZapiInstanceId] = useState<string>("");
+  const [waZapiToken, setWaZapiToken] = useState<string>("");
+  const [waZapiClientToken, setWaZapiClientToken] = useState<string>("");
+  const [waHasZapiToken, setWaHasZapiToken] = useState<boolean>(false);
+  const [waBusy, setWaBusy] = useState<boolean>(false);
+  const [waStatusMsg, setWaStatusMsg] = useState<string>("");
+
   const isIOS = isIOSDevice();
   const isStandalone = isStandalonePwa();
   const pushSupported =
@@ -37,40 +67,55 @@ export default function AdminPushBanner() {
 
     if (!pushSupported) {
       setPermission("unsupported");
-      return;
+    } else {
+      setPermission(Notification.permission);
     }
-
-    setPermission(Notification.permission);
 
     let active = true;
     (async () => {
-      try {
-        const reg = await navigator.serviceWorker.register("/sw.js", { scope: "/" });
-        const readyReg = await navigator.serviceWorker.ready;
-        const resolvedReg = readyReg || reg;
-        if (!active) return;
-        setSwReg(resolvedReg);
-
-        const existingSub = await resolvedReg.pushManager.getSubscription();
-        if (active) setSubscription(existingSub);
-      } catch (err) {
-        console.warn("[PUSH] SW init deferred:", err);
+      if (pushSupported) {
+        try {
+          const reg = await navigator.serviceWorker.register("/sw.js", { scope: "/" });
+          const readyReg = await navigator.serviceWorker.ready;
+          const resolvedReg = readyReg || reg;
+          if (active) {
+            setSwReg(resolvedReg);
+            const existingSub = await resolvedReg.pushManager.getSubscription();
+            if (active) setSubscription(existingSub);
+          }
+        } catch (err) {
+          console.warn("[PUSH] SW init deferred:", err);
+        }
       }
 
+      const idToken = await auth.currentUser?.getIdToken().catch(() => undefined);
+      const authHeaders: Record<string, string> = idToken ? { Authorization: `Bearer ${idToken}` } : {};
+
       try {
-        const idToken = await auth.currentUser?.getIdToken().catch(() => undefined);
-        const res = await fetch("/api/push/vapid-public-key", {
-          headers: idToken ? { Authorization: `Bearer ${idToken}` } : {},
-        });
+        const res = await fetch("/api/push/vapid-public-key", { headers: authHeaders });
         if (res.ok) {
           const data = await res.json();
-          if (active && data.publicKey) {
-            setVapidPublicKey(data.publicKey);
-          }
+          if (active && data.publicKey) setVapidPublicKey(data.publicKey);
         }
-      } catch (err) {
-        console.warn("[PUSH] Could not pre-fetch VAPID key:", err);
-      }
+      } catch {}
+
+      try {
+        const waRes = await fetch("/api/admin/whatsapp-alerts/config", { headers: authHeaders });
+        if (waRes.ok && active) {
+          const d = await waRes.json();
+          setWaEnabled(Boolean(d.enabled));
+          if (d.provider === "evolution" || d.provider === "zapi" || d.provider === "callmebot") {
+            setWaProvider(d.provider);
+          }
+          if (d.adminPhone) setWaAdminPhone(d.adminPhone);
+          setWaHasCallmebotKey(Boolean(d.hasCallmebotKey));
+          setWaEvolutionUrl(d.evolutionUrl || "");
+          setWaEvolutionInstance(d.evolutionInstance || "");
+          setWaHasEvolutionKey(Boolean(d.hasEvolutionKey));
+          setWaZapiInstanceId(d.zapiInstanceId || "");
+          setWaHasZapiToken(Boolean(d.hasZapiToken));
+        }
+      } catch {}
     })();
 
     return () => {
@@ -103,7 +148,6 @@ export default function AdminPushBanner() {
         return;
       }
 
-      // First PushManager await right inside user gesture handler
       const sub = await swReg.pushManager.subscribe({
         userVisibleOnly: true,
         applicationServerKey: urlBase64ToUint8Array(vapidPublicKey),
@@ -183,12 +227,81 @@ export default function AdminPushBanner() {
       if (data.success) {
         setStatusMsg(`✅ Push de teste enviado para ${data.sent} aparelho(s)!`);
       } else {
-        setStatusMsg("Nenhum aparelho inscrito ainda. Clique em 'Ativar Push' primeiro.");
+        setStatusMsg("Nenhum aparelho inscrito ainda. Clique em 'Ativar Push Aqui' primeiro.");
       }
     } catch {
       setStatusMsg("Erro ao disparar Push de teste.");
     } finally {
       setBusy(false);
+    }
+  };
+
+  const handleSaveWhatsAppConfig = async () => {
+    setWaBusy(true);
+    setWaStatusMsg("");
+    try {
+      const idToken = await auth.currentUser?.getIdToken().catch(() => undefined);
+      const res = await fetch("/api/admin/whatsapp-alerts/config", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
+        },
+        body: JSON.stringify({
+          enabled: waEnabled,
+          provider: waProvider,
+          adminPhone: waAdminPhone,
+          callmebotApiKey: waCallmebotKey,
+          evolutionUrl: waEvolutionUrl,
+          evolutionInstance: waEvolutionInstance,
+          evolutionApiKey: waEvolutionKey,
+          zapiInstanceId: waZapiInstanceId,
+          zapiToken: waZapiToken,
+          zapiClientToken: waZapiClientToken,
+        }),
+      });
+      if (res.ok) {
+        if (waCallmebotKey.trim()) setWaHasCallmebotKey(true);
+        if (waEvolutionKey.trim()) setWaHasEvolutionKey(true);
+        if (waZapiToken.trim()) setWaHasZapiToken(true);
+        setWaCallmebotKey("");
+        setWaEvolutionKey("");
+        setWaZapiToken("");
+        setWaZapiClientToken("");
+        setWaStatusMsg("✅ Configuração de alertas WhatsApp salva! Clique em 'Testar WhatsApp' para validar.");
+      } else {
+        const d = await res.json().catch(() => ({}));
+        setWaStatusMsg("⚠️ Erro ao salvar: " + (d.error || res.statusText));
+      }
+    } catch (err: any) {
+      setWaStatusMsg("⚠️ Erro de conexão: " + err?.message);
+    } finally {
+      setWaBusy(false);
+    }
+  };
+
+  const handleTestWhatsApp = async () => {
+    setWaBusy(true);
+    setWaStatusMsg("");
+    try {
+      const idToken = await auth.currentUser?.getIdToken().catch(() => undefined);
+      const res = await fetch("/api/admin/whatsapp-alerts/test", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
+        },
+      });
+      const data = await res.json();
+      if (data.sent) {
+        setWaStatusMsg(`✅ Mensagem de teste enviada para seu WhatsApp via ${String(data.provider || waProvider).toUpperCase()}!`);
+      } else {
+        setWaStatusMsg(`⚠️ Não enviado: ${data.error || "verifique se ativou e salvou sua chave."}`);
+      }
+    } catch (err: any) {
+      setWaStatusMsg("⚠️ Falha ao testar WhatsApp: " + err?.message);
+    } finally {
+      setWaBusy(false);
     }
   };
 
@@ -202,6 +315,11 @@ export default function AdminPushBanner() {
   };
 
   const needsIosInstall = isIOS && !isStandalone;
+  const waConfigured =
+    waEnabled &&
+    ((waProvider === "callmebot" && waHasCallmebotKey) ||
+      (waProvider === "evolution" && waHasEvolutionKey && Boolean(waEvolutionUrl)) ||
+      (waProvider === "zapi" && waHasZapiToken && Boolean(waZapiInstanceId)));
 
   return (
     <div className="bg-stone-900/90 border border-white/10 rounded-xl p-4 space-y-3">
@@ -209,12 +327,12 @@ export default function AdminPushBanner() {
         <div className="flex items-start gap-3">
           <div
             className={`w-9 h-9 rounded-lg flex items-center justify-center shrink-0 border ${
-              subscription
+              subscription || waConfigured
                 ? "bg-emerald-500/15 border-emerald-500/35 text-emerald-400"
                 : "bg-brand-red/15 border-brand-red/35 text-brand-red"
             }`}
           >
-            {subscription ? (
+            {subscription || waConfigured ? (
               <CheckCircle2 size={18} strokeWidth={1.75} aria-hidden="true" />
             ) : (
               <Smartphone size={18} strokeWidth={1.75} aria-hidden="true" />
@@ -223,7 +341,7 @@ export default function AdminPushBanner() {
           <div className="space-y-0.5">
             <div className="flex items-center gap-2 flex-wrap">
               <span className="text-xs font-bold text-white">
-                App iPhone & Notificações Push em Tempo Real
+                Alertas em Tempo Real (Push iPhone + WhatsApp)
               </span>
               {subscription ? (
                 <span className="text-[10px] font-mono font-bold uppercase px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
@@ -231,12 +349,17 @@ export default function AdminPushBanner() {
                 </span>
               ) : (
                 <span className="text-[10px] font-mono uppercase px-2 py-0.5 rounded bg-white/5 text-zinc-400 border border-white/10">
-                  {needsIosInstall ? "Instale no iPhone" : "Desativado"}
+                  {needsIosInstall ? "Instale no iPhone" : "Push Off"}
+                </span>
+              )}
+              {waConfigured && (
+                <span className="text-[10px] font-mono font-bold uppercase px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                  WhatsApp Ativo
                 </span>
               )}
             </div>
             <p className="text-[11px] text-zinc-400 leading-snug">
-              Alertas instantâneos na tela bloqueada: <strong>Novas Reservas / Sinal Pago</strong>,{" "}
+              Alertas instantâneos: <strong>Novas Reservas / Sinal Pago</strong>,{" "}
               <strong>Mensagens no Chat</strong> e <strong>Cancelamentos / Lista de Espera</strong>.
             </p>
           </div>
@@ -248,10 +371,10 @@ export default function AdminPushBanner() {
               type="button"
               disabled={busy}
               onClick={handleEnablePush}
-              className="bg-brand-red hover:bg-red-600 text-white text-xs font-semibold px-3.5 py-2 rounded-lg inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 transition-colors"
+              className="bg-brand-red hover:bg-red-600 text-white text-xs font-semibold px-3 py-2 rounded-lg inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 transition-colors"
             >
-              <Bell size={14} strokeWidth={1.75} aria-hidden="true" />
-              <span>{busy ? "Ativando..." : "Ativar Push Aqui"}</span>
+              <Bell size={13} strokeWidth={1.75} aria-hidden="true" />
+              <span>{busy ? "Ativando..." : "Ativar Push"}</span>
             </button>
           )}
 
@@ -270,13 +393,26 @@ export default function AdminPushBanner() {
                 type="button"
                 disabled={busy}
                 onClick={handleDisablePush}
-                className="bg-stone-800 hover:bg-stone-700 text-zinc-300 border border-white/10 text-xs px-3 py-2 rounded-lg inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                className="bg-stone-800 hover:bg-stone-700 text-zinc-300 border border-white/10 text-xs px-2.5 py-2 rounded-lg inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
               >
                 <BellOff size={13} strokeWidth={1.75} aria-hidden="true" />
-                <span>Desativar</span>
+                <span>Off</span>
               </button>
             </>
           )}
+
+          <button
+            type="button"
+            onClick={() => setShowWaPanel((prev) => !prev)}
+            className={`text-xs font-semibold px-3 py-2 rounded-lg inline-flex items-center gap-1.5 cursor-pointer border transition-colors ${
+              showWaPanel || waConfigured
+                ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/35 hover:bg-emerald-500/25"
+                : "bg-stone-800 hover:bg-stone-700 text-zinc-200 border-white/10"
+            }`}
+          >
+            <MessageSquare size={13} strokeWidth={1.75} aria-hidden="true" />
+            <span>Alertas WhatsApp</span>
+          </button>
 
           <button
             type="button"
@@ -284,7 +420,7 @@ export default function AdminPushBanner() {
             className="bg-stone-800 hover:bg-stone-700 text-zinc-200 border border-white/10 text-xs font-medium px-3 py-2 rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
           >
             <Share size={13} strokeWidth={1.75} aria-hidden="true" />
-            <span>Como instalar no iPhone</span>
+            <span>App iPhone</span>
           </button>
         </div>
       </div>
@@ -292,6 +428,203 @@ export default function AdminPushBanner() {
       {statusMsg && (
         <div className="text-xs font-mono text-emerald-300 bg-stone-950 border border-white/10 rounded-lg px-3 py-2">
           {statusMsg}
+        </div>
+      )}
+
+      {/* Unified WhatsApp Alerts Config Drawer (CallMeBot Free | Evolution API | Z-API) */}
+      {showWaPanel && (
+        <div className="bg-stone-950 border border-emerald-500/30 rounded-xl p-4 space-y-3.5 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 pb-2.5">
+            <span className="font-mono text-[11px] uppercase font-bold text-emerald-400">
+              💬 Bot de Alertas no WhatsApp do Administrador
+            </span>
+            <label className="inline-flex items-center gap-2 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={waEnabled}
+                onChange={(e) => setWaEnabled(e.target.checked)}
+                className="accent-emerald-500 w-3.5 h-3.5"
+              />
+              <span className="text-zinc-200 font-medium">Ativar envios automáticos</span>
+            </label>
+          </div>
+
+          {/* Provider Switcher */}
+          <div className="grid grid-cols-3 gap-2">
+            {(
+              [
+                { id: "callmebot", label: "CallMeBot (Grátis)" },
+                { id: "evolution", label: "Evolution API" },
+                { id: "zapi", label: "Z-API" },
+              ] as const
+            ).map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => setWaProvider(opt.id)}
+                className={`py-2 px-2.5 rounded-lg border font-mono text-[11px] font-bold transition-colors cursor-pointer ${
+                  waProvider === opt.id
+                    ? "bg-emerald-500/15 border-emerald-500/50 text-emerald-300"
+                    : "bg-stone-900 border-white/10 text-zinc-400 hover:text-white"
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+
+          {/* Admin Phone */}
+          <div>
+            <label className="text-[10px] font-mono uppercase text-zinc-400 block mb-1">
+              Seu WhatsApp para receber os alertas (DDI + DDD + Número)
+            </label>
+            <input
+              type="tel"
+              value={waAdminPhone}
+              onChange={(e) => setWaAdminPhone(e.target.value)}
+              placeholder="5511960623320"
+              className="w-full bg-stone-900 border border-white/15 rounded-lg px-3 py-2 text-xs font-mono text-white focus:outline-none focus:border-emerald-400"
+            />
+          </div>
+
+          {/* Provider-specific fields */}
+          {waProvider === "callmebot" && (
+            <div className="space-y-2.5">
+              <div className="bg-stone-900/90 border border-white/10 rounded-lg p-3 space-y-1.5 text-[11px] text-zinc-300">
+                <span className="font-mono text-[10px] uppercase font-bold text-amber-300 block">
+                  ⚡ Como ativar o CallMeBot grátis em 2 minutos:
+                </span>
+                <p>
+                  1. Toque no botão abaixo e envie a mensagem pronta <code className="text-emerald-300">I allow callmebot to send me messages</code> no WhatsApp.
+                </p>
+                <p>
+                  2. O bot responderá em segundos com sua <strong>APIKEY</strong>. Cole abaixo, marque <em>Ativar</em> e salve!
+                </p>
+                <a
+                  href="https://wa.me/34644718199?text=I%20allow%20callmebot%20to%20send%20me%20messages"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 mt-1 bg-emerald-600/20 hover:bg-emerald-600/30 text-emerald-300 border border-emerald-500/35 px-3 py-1.5 rounded-md font-mono text-[10px] font-bold transition-colors"
+                >
+                  <ExternalLink size={12} />
+                  <span>Abrir WhatsApp e Pegar Minha APIKEY Grátis</span>
+                </a>
+              </div>
+              <div>
+                <label className="text-[10px] font-mono uppercase text-zinc-400 block mb-1">
+                  CallMeBot APIKEY {waHasCallmebotKey ? "(✓ já salva — deixe vazio para manter)" : ""}
+                </label>
+                <input
+                  type="password"
+                  value={waCallmebotKey}
+                  onChange={(e) => setWaCallmebotKey(e.target.value)}
+                  placeholder={waHasCallmebotKey ? "•••••••• (chave salva)" : "Ex: 1234567"}
+                  className="w-full bg-stone-900 border border-white/15 rounded-lg px-3 py-2 text-xs font-mono text-white focus:outline-none focus:border-emerald-400"
+                />
+              </div>
+            </div>
+          )}
+
+          {waProvider === "evolution" && (
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+              <div>
+                <label className="text-[10px] font-mono uppercase text-zinc-400 block mb-1">URL da Evolution API</label>
+                <input
+                  type="url"
+                  value={waEvolutionUrl}
+                  onChange={(e) => setWaEvolutionUrl(e.target.value)}
+                  placeholder="https://api.seudominio.com"
+                  className="w-full bg-stone-900 border border-white/15 rounded-lg px-3 py-2 text-xs font-mono text-white focus:outline-none focus:border-emerald-400"
+                />
+              </div>
+              <div>
+                <label className="text-[10px] font-mono uppercase text-zinc-400 block mb-1">Nome da Instância</label>
+                <input
+                  type="text"
+                  value={waEvolutionInstance}
+                  onChange={(e) => setWaEvolutionInstance(e.target.value)}
+                  placeholder="triangulo-estudio"
+                  className="w-full bg-stone-900 border border-white/15 rounded-lg px-3 py-2 text-xs font-mono text-white focus:outline-none focus:border-emerald-400"
+                />
+              </div>
+              <div>
+                <label className="text-[10px] font-mono uppercase text-zinc-400 block mb-1">
+                  API Key {waHasEvolutionKey ? "(✓ salva)" : ""}
+                </label>
+                <input
+                  type="password"
+                  value={waEvolutionKey}
+                  onChange={(e) => setWaEvolutionKey(e.target.value)}
+                  placeholder={waHasEvolutionKey ? "••••••••" : "Sua Evolution API Key"}
+                  className="w-full bg-stone-900 border border-white/15 rounded-lg px-3 py-2 text-xs font-mono text-white focus:outline-none focus:border-emerald-400"
+                />
+              </div>
+            </div>
+          )}
+
+          {waProvider === "zapi" && (
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+              <div>
+                <label className="text-[10px] font-mono uppercase text-zinc-400 block mb-1">Instance ID</label>
+                <input
+                  type="text"
+                  value={waZapiInstanceId}
+                  onChange={(e) => setWaZapiInstanceId(e.target.value)}
+                  placeholder="3C9F..."
+                  className="w-full bg-stone-900 border border-white/15 rounded-lg px-3 py-2 text-xs font-mono text-white focus:outline-none focus:border-emerald-400"
+                />
+              </div>
+              <div>
+                <label className="text-[10px] font-mono uppercase text-zinc-400 block mb-1">
+                  Token {waHasZapiToken ? "(✓ salvo)" : ""}
+                </label>
+                <input
+                  type="password"
+                  value={waZapiToken}
+                  onChange={(e) => setWaZapiToken(e.target.value)}
+                  placeholder={waHasZapiToken ? "••••••••" : "Token Z-API"}
+                  className="w-full bg-stone-900 border border-white/15 rounded-lg px-3 py-2 text-xs font-mono text-white focus:outline-none focus:border-emerald-400"
+                />
+              </div>
+              <div>
+                <label className="text-[10px] font-mono uppercase text-zinc-400 block mb-1">Client-Token (opcional)</label>
+                <input
+                  type="password"
+                  value={waZapiClientToken}
+                  onChange={(e) => setWaZapiClientToken(e.target.value)}
+                  placeholder="Account Security Token"
+                  className="w-full bg-stone-900 border border-white/15 rounded-lg px-3 py-2 text-xs font-mono text-white focus:outline-none focus:border-emerald-400"
+                />
+              </div>
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center gap-2 pt-1">
+            <button
+              type="button"
+              disabled={waBusy}
+              onClick={handleSaveWhatsAppConfig}
+              className="bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold px-4 py-2 rounded-lg inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+            >
+              <Save size={13} strokeWidth={1.75} aria-hidden="true" />
+              <span>{waBusy ? "Salvando..." : "Salvar Configuração"}</span>
+            </button>
+            <button
+              type="button"
+              disabled={waBusy}
+              onClick={handleTestWhatsApp}
+              className="bg-stone-800 hover:bg-stone-700 text-emerald-300 border border-emerald-500/35 text-xs font-semibold px-4 py-2 rounded-lg inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+            >
+              <Send size={13} strokeWidth={1.75} aria-hidden="true" />
+              <span>Testar Alerta no WhatsApp</span>
+            </button>
+          </div>
+
+          {waStatusMsg && (
+            <div className="text-[11px] font-mono text-zinc-200 bg-stone-900 border border-white/10 rounded-lg px-3 py-2">
+              {waStatusMsg}
+            </div>
+          )}
         </div>
       )}
 
@@ -321,7 +654,7 @@ export default function AdminPushBanner() {
             </li>
             <li>
               Feche o Safari, abra o ícone <strong className="text-white">Triângulo Admin</strong> na Tela de Início,
-              faça login e toque em <strong className="text-brand-red">&ldquo;Ativar Push Aqui&rdquo;</strong>.
+              faça login e toque em <strong className="text-brand-red">&ldquo;Ativar Push&rdquo;</strong>.
             </li>
           </ol>
         </div>

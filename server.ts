@@ -809,13 +809,17 @@ app.post("/api/waitlist/notify", strictApiLimiter, async (req, res) => {
     console.warn("[WAITLIST] Email notification deferred:", mailErr);
   }
 
-  // Trigger iPhone Push Notification for Admin
+  // Trigger iPhone Push + WhatsApp Alert for Admin
   sendAdminPushNotification({
     title: `🔔 Lista de Espera — ${String(name || "Interessado").slice(0, 40)}`,
     body: `Quer ${String(date)} (${String(timeSlot || "-")}) · WhatsApp: ${String(phone || "-")}`,
     url: "/admin?tab=admin-bookings",
     tag: `waitlist-${Date.now()}`,
   }).catch(() => {});
+
+  sendAdminWhatsAppAlert(
+    `🔔 *Lista de Espera — Triângulo Estúdio*\n\nInteressado: *${String(name || "Cliente")}*\nData desejada: *${String(date)}* (${String(timeSlot || "-")})\nWhatsApp: ${String(phone || "-")}\nE-mail: ${String(email)}`
+  ).catch(() => {});
 
   return res.json({ success: true });
 });
@@ -1058,19 +1062,242 @@ app.post("/api/push/test", requireAdminAuth, strictApiLimiter, async (_req, res)
   return res.json({ success: result.sent > 0, ...result });
 });
 
-// Client chat message -> triggers instant iPhone Push to Admin
+// =========================================================================
+// UNIFIED ADMIN WHATSAPP ALERTS (CallMeBot Free | Evolution API | Z-API)
+// =========================================================================
+interface WhatsAppAlertConfig {
+  enabled: boolean;
+  provider: "callmebot" | "evolution" | "zapi";
+  adminPhone: string;
+  callmebotApiKey: string;
+  evolutionUrl: string;
+  evolutionInstance: string;
+  evolutionApiKey: string;
+  zapiInstanceId: string;
+  zapiToken: string;
+  zapiClientToken: string;
+}
+
+const whatsappConfigPath = path.join(process.cwd(), ".whatsapp-alerts.json");
+
+function getDefaultWhatsAppConfig(): WhatsAppAlertConfig {
+  const envProvider = (process.env.WHATSAPP_PROVIDER || "callmebot").toLowerCase();
+  const provider: WhatsAppAlertConfig["provider"] =
+    envProvider === "evolution" || envProvider === "zapi" ? envProvider : "callmebot";
+  return {
+    enabled: Boolean(process.env.CALLMEBOT_APIKEY || process.env.EVOLUTION_API_KEY || process.env.ZAPI_TOKEN),
+    provider,
+    adminPhone: (process.env.WHATSAPP_ADMIN_PHONE || "5511960623320").replace(/\D/g, ""),
+    callmebotApiKey: process.env.CALLMEBOT_APIKEY || "",
+    evolutionUrl: process.env.EVOLUTION_API_URL || "",
+    evolutionInstance: process.env.EVOLUTION_INSTANCE || "",
+    evolutionApiKey: process.env.EVOLUTION_API_KEY || "",
+    zapiInstanceId: process.env.ZAPI_INSTANCE_ID || "",
+    zapiToken: process.env.ZAPI_TOKEN || "",
+    zapiClientToken: process.env.ZAPI_CLIENT_TOKEN || "",
+  };
+}
+
+async function loadWhatsAppAlertConfig(): Promise<WhatsAppAlertConfig> {
+  const defaults = getDefaultWhatsAppConfig();
+  try {
+    const db = getServerDb();
+    if (db) {
+      const snap = await getDoc(doc(db, "site_settings", "whatsapp_alerts"));
+      if (snap.exists()) {
+        return { ...defaults, ...(snap.data() as Partial<WhatsAppAlertConfig>) };
+      }
+    }
+  } catch {}
+
+  if (fs.existsSync(whatsappConfigPath)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(whatsappConfigPath, "utf8"));
+      return { ...defaults, ...parsed };
+    } catch {}
+  }
+  return defaults;
+}
+
+async function saveWhatsAppAlertConfig(cfg: WhatsAppAlertConfig): Promise<void> {
+  try {
+    fs.writeFileSync(whatsappConfigPath, JSON.stringify(cfg, null, 2), "utf8");
+  } catch {}
+  try {
+    const db = getServerDb();
+    if (db) {
+      await setDoc(
+        doc(db, "site_settings", "whatsapp_alerts"),
+        { ...cfg, updatedAt: new Date().toISOString() },
+        { merge: true }
+      );
+    }
+  } catch (err) {
+    console.warn("[WHATSAPP] Could not persist config to Firestore:", err);
+  }
+}
+
+async function sendAdminWhatsAppAlert(message: string): Promise<{ sent: boolean; provider?: string; error?: string }> {
+  try {
+    const cfg = await loadWhatsAppAlertConfig();
+    if (!cfg.enabled) return { sent: false, error: "Alertas WhatsApp desativados." };
+
+    const cleanPhone = (cfg.adminPhone || "").replace(/\D/g, "");
+    if (!cleanPhone || cleanPhone.length < 10) {
+      return { sent: false, error: "Número de WhatsApp do administrador inválido." };
+    }
+    const targetPhone = cleanPhone.startsWith("55") ? cleanPhone : `55${cleanPhone}`;
+
+    if (cfg.provider === "callmebot") {
+      if (!cfg.callmebotApiKey.trim()) {
+        return { sent: false, provider: "callmebot", error: "CallMeBot APIKEY não configurada." };
+      }
+      const url = `https://api.callmebot.com/whatsapp.php?phone=${encodeURIComponent(
+        targetPhone
+      )}&text=${encodeURIComponent(message)}&apikey=${encodeURIComponent(cfg.callmebotApiKey.trim())}`;
+      const resp = await fetch(url);
+      if (!resp.ok) {
+        const body = await resp.text().catch(() => "");
+        return { sent: false, provider: "callmebot", error: `CallMeBot HTTP ${resp.status}: ${body.slice(0, 120)}` };
+      }
+      return { sent: true, provider: "callmebot" };
+    }
+
+    if (cfg.provider === "evolution") {
+      const baseUrl = cfg.evolutionUrl.replace(/\/+$/, "");
+      if (!baseUrl || !cfg.evolutionInstance.trim() || !cfg.evolutionApiKey.trim()) {
+        return { sent: false, provider: "evolution", error: "Preencha URL, Instância e API Key da Evolution API." };
+      }
+      const resp = await fetch(`${baseUrl}/message/sendText/${encodeURIComponent(cfg.evolutionInstance.trim())}`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          apikey: cfg.evolutionApiKey.trim(),
+        },
+        body: JSON.stringify({
+          number: targetPhone,
+          text: message,
+        }),
+      });
+      if (!resp.ok) {
+        const body = await resp.text().catch(() => "");
+        return { sent: false, provider: "evolution", error: `Evolution HTTP ${resp.status}: ${body.slice(0, 120)}` };
+      }
+      return { sent: true, provider: "evolution" };
+    }
+
+    if (cfg.provider === "zapi") {
+      if (!cfg.zapiInstanceId.trim() || !cfg.zapiToken.trim()) {
+        return { sent: false, provider: "zapi", error: "Preencha Instance ID e Token da Z-API." };
+      }
+      const headers: Record<string, string> = { "Content-Type": "application/json" };
+      if (cfg.zapiClientToken.trim()) {
+        headers["Client-Token"] = cfg.zapiClientToken.trim();
+      }
+      const resp = await fetch(
+        `https://api.z-api.io/instances/${encodeURIComponent(cfg.zapiInstanceId.trim())}/token/${encodeURIComponent(
+          cfg.zapiToken.trim()
+        )}/send-text`,
+        {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            phone: targetPhone,
+            message,
+          }),
+        }
+      );
+      if (!resp.ok) {
+        const body = await resp.text().catch(() => "");
+        return { sent: false, provider: "zapi", error: `Z-API HTTP ${resp.status}: ${body.slice(0, 120)}` };
+      }
+      return { sent: true, provider: "zapi" };
+    }
+
+    return { sent: false, error: "Provedor WhatsApp desconhecido." };
+  } catch (err: any) {
+    console.warn("[WHATSAPP] Failed to send admin alert:", err?.message || err);
+    return { sent: false, error: err?.message || "Erro ao conectar ao provedor WhatsApp." };
+  }
+}
+
+app.get("/api/admin/whatsapp-alerts/config", requireAdminAuth, async (_req, res) => {
+  const cfg = await loadWhatsAppAlertConfig();
+  return res.json({
+    enabled: cfg.enabled,
+    provider: cfg.provider,
+    adminPhone: cfg.adminPhone,
+    hasCallmebotKey: Boolean(cfg.callmebotApiKey),
+    evolutionUrl: cfg.evolutionUrl,
+    evolutionInstance: cfg.evolutionInstance,
+    hasEvolutionKey: Boolean(cfg.evolutionApiKey),
+    zapiInstanceId: cfg.zapiInstanceId,
+    hasZapiToken: Boolean(cfg.zapiToken),
+    hasZapiClientToken: Boolean(cfg.zapiClientToken),
+  });
+});
+
+app.post("/api/admin/whatsapp-alerts/config", requireAdminAuth, strictApiLimiter, async (req, res) => {
+  const existing = await loadWhatsAppAlertConfig();
+  const body = req.body || {};
+  const nextProvider: WhatsAppAlertConfig["provider"] =
+    body.provider === "evolution" || body.provider === "zapi" ? body.provider : "callmebot";
+
+  const updated: WhatsAppAlertConfig = {
+    enabled: typeof body.enabled === "boolean" ? body.enabled : existing.enabled,
+    provider: nextProvider,
+    adminPhone: String(body.adminPhone ?? existing.adminPhone).replace(/\D/g, "").slice(0, 15),
+    callmebotApiKey:
+      typeof body.callmebotApiKey === "string" && body.callmebotApiKey.trim() !== ""
+        ? body.callmebotApiKey.trim()
+        : existing.callmebotApiKey,
+    evolutionUrl: typeof body.evolutionUrl === "string" ? body.evolutionUrl.trim() : existing.evolutionUrl,
+    evolutionInstance:
+      typeof body.evolutionInstance === "string" ? body.evolutionInstance.trim() : existing.evolutionInstance,
+    evolutionApiKey:
+      typeof body.evolutionApiKey === "string" && body.evolutionApiKey.trim() !== ""
+        ? body.evolutionApiKey.trim()
+        : existing.evolutionApiKey,
+    zapiInstanceId: typeof body.zapiInstanceId === "string" ? body.zapiInstanceId.trim() : existing.zapiInstanceId,
+    zapiToken:
+      typeof body.zapiToken === "string" && body.zapiToken.trim() !== "" ? body.zapiToken.trim() : existing.zapiToken,
+    zapiClientToken:
+      typeof body.zapiClientToken === "string" && body.zapiClientToken.trim() !== ""
+        ? body.zapiClientToken.trim()
+        : existing.zapiClientToken,
+  };
+
+  await saveWhatsAppAlertConfig(updated);
+  return res.json({ success: true, provider: updated.provider, enabled: updated.enabled });
+});
+
+app.post("/api/admin/whatsapp-alerts/test", requireAdminAuth, strictApiLimiter, async (_req, res) => {
+  const result = await sendAdminWhatsAppAlert(
+    "🔔 *Triângulo Estúdio — Teste de Alerta WhatsApp*\n\nConexão ativa! Você receberá aqui alertas automáticos de:\n• 📸 Novas reservas e sinais pagos\n• 💬 Mensagens de clientes no Chat\n• ⚠️ Cancelamentos e Lista de Espera"
+  );
+  return res.status(result.sent ? 200 : 400).json(result);
+});
+
+// Client chat message -> triggers instant iPhone Push + WhatsApp Alert to Admin
 app.post("/api/push/notify-chat", requireAuth, strictApiLimiter, async (req, res) => {
   const authUser = (req as any).authUser as { uid: string; email: string };
   const { senderName, text } = req.body || {};
   const preview = String(text || "").trim().slice(0, 140);
   if (!preview) return res.json({ success: false });
 
+  const displaySender = String(senderName || authUser.email).slice(0, 60);
+
   await sendAdminPushNotification({
-    title: `💬 Nova mensagem de ${String(senderName || authUser.email).slice(0, 60)}`,
+    title: `💬 Nova mensagem de ${displaySender}`,
     body: preview,
     url: "/admin?tab=admin-chat",
     tag: `chat-${authUser.uid}`,
   });
+
+  sendAdminWhatsAppAlert(
+    `💬 *Nova Mensagem no Chat — Triângulo Estúdio*\n\nDe: *${displaySender}*\nMensagem: "${preview}"\n\nResponder no App Admin:\n${process.env.APP_URL || "https://trianguloestudio.online"}/admin?tab=admin-chat`
+  ).catch(() => {});
+
   return res.json({ success: true });
 });
 
@@ -1506,13 +1733,17 @@ app.post("/api/send-booking-email", requireAuth, strictApiLimiter, async (req, r
       console.error(`[Email] Error sending admin email to ${adminRecipients.join(", ")}:`, adminErr);
     }
 
-    // Trigger iPhone Push Notification for Admin (Event 1: New Booking)
+    // Trigger iPhone Push + WhatsApp Alert for Admin (Event 1: New Booking)
     sendAdminPushNotification({
       title: `📸 Nova Reserva #${bookingId} — ${clientName}`,
       body: `${date} (${timeSlot}) · R$ ${(Number(totalPrice) || 0).toFixed(2).replace(".", ",")}`,
       url: "/admin?tab=admin-bookings",
       tag: `booking-${bookingId}`,
     }).catch(() => {});
+
+    sendAdminWhatsAppAlert(
+      `📸 *Novo Agendamento #${bookingId} — Triângulo Estúdio*\n\nCliente: *${clientName}*\nWhatsApp: ${clientPhone || "-"}\nData: *${date}* (${timeSlot})\nValor Total: *R$ ${(Number(totalPrice) || 0).toFixed(2).replace(".", ",")}*\n\nAbrir no App Admin:\n${process.env.APP_URL || "https://trianguloestudio.online"}/admin?tab=admin-bookings`
+    ).catch(() => {});
 
     return res.json({ 
       success: clientEmailSent || adminEmailSent, 
@@ -1816,13 +2047,17 @@ app.post("/api/send-cancelled-booking-email", requireAuth, strictApiLimiter, asy
       });
     }
 
-    // Trigger iPhone Push Notification for Admin (Event 3: Cancellation)
+    // Trigger iPhone Push + WhatsApp Alert for Admin (Event 3: Cancellation)
     sendAdminPushNotification({
       title: `⚠️ Reserva Cancelada #${bookingId}`,
       body: `${clientName || "Cliente"} · ${date} (${timeSlot}) liberado na agenda`,
       url: "/admin?tab=admin-bookings",
       tag: `cancel-${bookingId}`,
     }).catch(() => {});
+
+    sendAdminWhatsAppAlert(
+      `⚠️ *Reserva Cancelada #${bookingId}*\n\nCliente: *${clientName || "Cliente"}*\nData liberada: *${date}* (${timeSlot})\nOrigem: ${cancelledBy}`
+    ).catch(() => {});
 
     return res.json({ success: true, message: "Aviso de cancelamento de reserva enviado ao administrador e cliente." });
   } catch (error: any) {
@@ -2237,13 +2472,17 @@ const handleInfinitePayWebhook = async (req: express.Request, res: express.Respo
 
           // Só envia e-mail de aprovação quando o pagamento foi realmente aprovado
           if (isApproved) {
-            // Trigger iPhone Push Notification for Admin (Event 1: Deposit Paid)
+            // Trigger iPhone Push + WhatsApp Alert for Admin (Event 1: Deposit Paid)
             sendAdminPushNotification({
               title: `💰 Sinal Pago! Reserva #${bookingId}`,
               body: `${bookingData.clientName || "Cliente"} confirmou pagamento via InfinitePay (${bookingData.date || ""})`,
               url: "/admin?tab=admin-bookings",
               tag: `paid-${bookingId}`,
             }).catch(() => {});
+
+            sendAdminWhatsAppAlert(
+              `💰 *Sinal Pago! Reserva #${bookingId} Confirmada*\n\nCliente: *${bookingData.clientName || "Cliente"}*\nData: *${bookingData.date || "-"}* (${bookingData.timeSlot || "-"})\nPagamento aprovado via InfinitePay ✅`
+            ).catch(() => {});
 
             try {
               const transporter = getSMTPTransporter();
