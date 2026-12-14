@@ -10,7 +10,7 @@ import {
   Upload, Check, CreditCard, ChevronRight, Settings, Plus, Trash2, 
   Sparkles, Bell, Send, Image as ImageIcon, Key, RefreshCw, AlertTriangle,
   Activity, Eye, EyeOff, MousePointer, BarChart2, Download, Database, HardDrive,
-  Zap, Gauge, FileText, Star, Users, UserCheck, Shield, Layers, Award,
+  Zap, Gauge, FileText, Star, Users, UserCheck, Shield, ShieldCheck, Layers, Award,
   Sliders, Camera, Edit3, CheckCircle2, Power, Search, Maximize2, Minimize2, Globe, Clock, Video
 } from "lucide-react";
 import { 
@@ -574,10 +574,15 @@ export default function CustomerPanel({
   const [isFullScreen, setIsFullScreen] = useState(false);
   const [sessionTimeLeft, setSessionTimeLeft] = useState<number>(1800); // 30 minutes in seconds
   const lastActivityRef = useRef<number>(Date.now());
+  const isPersistentAppSession =
+    standaloneAppMode ||
+    (typeof window !== "undefined" &&
+      (window.matchMedia?.("(display-mode: standalone)")?.matches ||
+        Boolean((window.navigator as any)?.standalone)));
 
-  // Inactivity session timer hook
+  // Inactivity session timer hook (disabled in installed App/PWA — stays logged in until manual Logout)
   useEffect(() => {
-    if (!user) return;
+    if (!user || isPersistentAppSession) return;
 
     const resetActivity = () => {
       lastActivityRef.current = Date.now();
@@ -609,7 +614,7 @@ export default function CustomerPanel({
       window.removeEventListener("touchstart", resetActivity);
       clearInterval(interval);
     };
-  }, [user]);
+  }, [user, isPersistentAppSession]);
 
   // Always open in full screen when opened
   useEffect(() => {
@@ -2746,14 +2751,24 @@ export default function CustomerPanel({
               <div className="flex items-center gap-2">
                 {user && (
                   <>
-                    {/* Session Timeout Indicator */}
-                    <div 
-                      title="Tempo restante de sessão por inatividade (30min)"
-                      className="hidden md:flex items-center gap-1.5 px-2.5 py-1 bg-stone-950 border border-emerald-500/30 rounded font-mono text-[10px] text-emerald-400"
-                    >
-                      <Clock size={12} className="animate-pulse" />
-                      <span>{Math.floor(sessionTimeLeft / 60)}m {sessionTimeLeft % 60}s</span>
-                    </div>
+                    {/* Session Status / Timeout Indicator */}
+                    {isPersistentAppSession ? (
+                      <div
+                        title="Modo Aplicativo: você permanece conectado até clicar em Sair"
+                        className="hidden md:flex items-center gap-1.5 px-2.5 py-1 bg-stone-950 border border-emerald-500/30 rounded font-mono text-[10px] text-emerald-400"
+                      >
+                        <ShieldCheck size={12} />
+                        <span>Sessão Contínua</span>
+                      </div>
+                    ) : (
+                      <div 
+                        title="Tempo restante de sessão por inatividade (30min)"
+                        className="hidden md:flex items-center gap-1.5 px-2.5 py-1 bg-stone-950 border border-emerald-500/30 rounded font-mono text-[10px] text-emerald-400"
+                      >
+                        <Clock size={12} className="animate-pulse" />
+                        <span>{Math.floor(sessionTimeLeft / 60)}m {sessionTimeLeft % 60}s</span>
+                      </div>
+                    )}
 
                     {/* Toggle Fullscreen / Windowed Mode */}
                     <button

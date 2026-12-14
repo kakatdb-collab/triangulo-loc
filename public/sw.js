@@ -4,7 +4,7 @@
  * app icon badge updates (iOS 16.4+), and deep-linking into /admin tabs.
  */
 
-const CACHE_NAME = 'triangulo-estudio-pwa-v5';
+const CACHE_NAME = 'triangulo-estudio-pwa-v6';
 const STATIC_ASSETS = [
   '/',
   '/index.html',
@@ -71,7 +71,10 @@ self.addEventListener('push', (event) => {
       badge: payload.badge || '/icons/icon-192.png',
       tag: payload.tag || 'triangulo-admin',
       renotify: true,
-      vibrate: [180, 80, 180],
+      silent: false,
+      requireInteraction: payload.requireInteraction !== false,
+      timestamp: payload.timestamp || Date.now(),
+      vibrate: [250, 100, 250, 100, 250],
       data: { url: payload.url || '/admin' },
     })
     .then(() => {

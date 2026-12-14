@@ -989,11 +989,15 @@ async function sendAdminPushNotification(payload: {
     const subs = await loadAdminPushSubscriptions();
     if (!subs.length) return { sent: 0, failed: 0 };
 
+    const safeTag = (payload.tag || "triangulo-admin").replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 32) || "triangulo-admin";
     const message = JSON.stringify({
       title: payload.title,
       body: payload.body,
       url: payload.url || "/admin",
-      tag: payload.tag || "triangulo-admin",
+      tag: safeTag,
+      priority: "high",
+      requireInteraction: true,
+      timestamp: Date.now(),
       icon: "/icons/icon-192.png",
       badge: "/icons/icon-192.png",
     });
@@ -1008,7 +1012,11 @@ async function sendAdminPushNotification(payload: {
           await webpush.sendNotification(
             { endpoint: sub.endpoint, keys: sub.keys },
             message,
-            { TTL: 60 * 60, urgency: "high" }
+            {
+              TTL: 60 * 60 * 24, // 24h so locked/offline phones receive immediately upon waking
+              urgency: "high",
+              topic: safeTag,
+            }
           );
           validSubs.push(sub);
           sent += 1;

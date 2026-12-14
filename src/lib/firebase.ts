@@ -7,6 +7,8 @@ import { initializeApp, getApps, getApp } from "firebase/app";
 import "firebase/auth";
 import { 
   getAuth, 
+  setPersistence,
+  browserLocalPersistence,
   signInWithEmailAndPassword, 
   createUserWithEmailAndPassword, 
   sendPasswordResetEmail,
@@ -63,6 +65,13 @@ function initAuthInstance() {
 }
 
 export const auth = initAuthInstance();
+
+// Keep session persisted across app restarts and lock screen (only sign out on explicit Logout)
+if (typeof window !== "undefined") {
+  setPersistence(auth, browserLocalPersistence).catch((err) => {
+    console.warn("Firebase Auth persistence fallback:", err);
+  });
+}
 
 // Initialize Google Auth Provider
 export const googleProvider = new GoogleAuthProvider();
