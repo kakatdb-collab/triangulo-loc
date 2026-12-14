@@ -6,6 +6,7 @@
 import express from "express";
 import path from "path";
 import fs from "fs";
+import crypto from "crypto";
 import nodemailer from "nodemailer";
 import { createServer as createViteServer } from "vite";
 import dotenv from "dotenv";
@@ -1224,9 +1225,104 @@ async function saveWhatsAppAlertConfig(
   }
 }
 
+const contractsStorageDir = path.join(process.cwd(), "uploads", "contracts");
+
+function getContractSigningSecret(): string {
+  return (
+    process.env.CONTRACT_SIGNING_SECRET ||
+    process.env.VAPID_PRIVATE_KEY ||
+    firebaseConfig?.apiKey ||
+    "triangulo-estudio-contract-secret-v1"
+  );
+}
+
+function signContractToken(bookingId: string): string {
+  return crypto
+    .createHmac("sha256", getContractSigningSecret())
+    .update(`contract:${bookingId}`)
+    .digest("hex")
+    .slice(0, 24);
+}
+
+function saveBookingContractPdfForShare(bookingId: string, pdfBuffer: Buffer): string | null {
+  try {
+    const safeId = String(bookingId || "contrato").replace(/[^a-zA-Z0-9_-]/g, "");
+    if (!safeId || !pdfBuffer?.length) return null;
+    fs.mkdirSync(contractsStorageDir, { recursive: true });
+    const filePath = path.join(contractsStorageDir, `${safeId}.pdf`);
+    fs.writeFileSync(filePath, pdfBuffer);
+
+    const baseUrl = (process.env.APP_URL || "https://trianguloestudio.online").replace(/\/$/, "");
+    const token = signContractToken(safeId);
+    return `${baseUrl}/api/contracts/${encodeURIComponent(safeId)}/pdf?token=${token}`;
+  } catch (err) {
+    console.warn("[CONTRACT] Failed to save shareable PDF:", err);
+    return null;
+  }
+}
+
+function formatWhatsAppContractMessage(bookingData: any, pdfUrl?: string | null): string {
+  const bookingId = String(bookingData.bookingId || bookingData.id || "0000").replace(/^#/, "");
+  const clientName = bookingData.clientName || "Cliente";
+  const clientEmail = bookingData.clientEmail || "-";
+  const clientPhone = bookingData.clientPhone || "-";
+  const clientCpfCnpj = bookingData.clientCpfCnpj || "-";
+  const spaceName = bookingData.spaceName || "Triângulo Estúdio (90m²)";
+  const rawDate = String(bookingData.date || "");
+  const formattedDate = /^\d{4}-\d{2}-\d{2}$/.test(rawDate)
+    ? rawDate.split("-").reverse().join("/")
+    : rawDate || "-";
+  const timeSlot = bookingData.timeSlot || "-";
+  const durationHours = Number(bookingData.durationHours || 0);
+  const totalPrice = Number(bookingData.totalPrice || 0);
+  const depositPaid = Boolean(bookingData.depositPaid);
+  const depositAmount = Math.min(100, totalPrice);
+  const remainingAmount = Math.max(0, totalPrice - depositAmount);
+  const addressParts = [
+    bookingData.clientAddress,
+    bookingData.clientAddressNum ? `nº ${bookingData.clientAddressNum}` : "",
+    bookingData.clientAddressBairro,
+    bookingData.clientAddressCidade,
+    bookingData.clientAddressUF,
+  ].filter(Boolean);
+  const clientAddressLine = addressParts.length ? addressParts.join(", ") : "";
+  const fmtBRL = (v: number) => `R$ ${v.toFixed(2).replace(".", ",")}`;
+  const appUrl = (process.env.APP_URL || "https://trianguloestudio.online").replace(/\/$/, "");
+
+  const lines = [
+    `📄 *CONTRATO DE LOCAÇÃO — #${bookingId}*`,
+    `🔺 *Triângulo Estúdio Fotoclub* (CNPJ 17.351.213/0001-60)`,
+    `Largo do Paissandu, 72 - Conj. 1803 · Centro, SP`,
+    ``,
+    `👤 *LOCATÁRIO*`,
+    `• Nome: *${clientName}*`,
+    `• CPF/CNPJ: ${clientCpfCnpj}`,
+    `• WhatsApp: ${clientPhone}`,
+    `• E-mail: ${clientEmail}`,
+    ...(clientAddressLine ? [`• Endereço: ${clientAddressLine}`] : []),
+    ``,
+    `📅 *DADOS DA LOCAÇÃO*`,
+    `• Espaço: ${spaceName}`,
+    `• Data: *${formattedDate}*`,
+    `• Horário: *${timeSlot}*${durationHours ? ` (${durationHours}h)` : ""}`,
+    `• Valor Total: *${fmtBRL(totalPrice)}*`,
+    `• Sinal: ${fmtBRL(depositAmount)} (${depositPaid ? "✅ PAGO" : "⏳ Aguardando pagamento"})`,
+    `• Saldo Restante: ${fmtBRL(remainingAmount)}`,
+    ``,
+    `⚖️ *CLÁUSULAS ACEITAS NO AGENDAMENTO*`,
+    `• *Pontualidade:* O horário conta rigorosamente a partir do horário agendado; atrasos não são descontados nem compensados.`,
+    `• *Remarcação:* Antecedência mínima de 48h (abaixo disso perde-se o valor da reserva), dentro de 30 dias.`,
+    `• *Cancelamento:* Não há restituição do valor da reserva; permanece como crédito válido por 30 dias.`,
+    ``,
+    ...(pdfUrl ? [`📎 *Baixar PDF Oficial do Contrato:*\n${pdfUrl}\n`] : []),
+    `📲 *Gerenciar no App Admin:*\n${appUrl}/admin?tab=admin-bookings`,
+  ];
+  return lines.join("\n");
+}
+
 async function sendAdminWhatsAppAlert(
   message: string,
-  options?: { forceTest?: boolean }
+  options?: { forceTest?: boolean; documentUrl?: string | null; documentCaption?: string }
 ): Promise<{ sent: boolean; provider?: string; error?: string; detail?: string }> {
   try {
     const cfg = await loadWhatsAppAlertConfig();
@@ -1254,6 +1350,17 @@ async function sendAdminWhatsAppAlert(
       if (!resp.ok) {
         const body = await resp.text().catch(() => "");
         return { sent: false, provider: "telegram", error: `Telegram HTTP ${resp.status}: ${body.slice(0, 120)}` };
+      }
+      if (options?.documentUrl && /^https:\/\//i.test(options.documentUrl) && !/localhost|127\.0\.0\.1/i.test(options.documentUrl)) {
+        fetch(`https://api.telegram.org/bot${encodeURIComponent(cfg.telegramBotToken.trim())}/sendDocument`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            chat_id: cfg.telegramChatId.trim(),
+            document: options.documentUrl,
+            caption: options.documentCaption || "Contrato de Locação (PDF)",
+          }),
+        }).catch(() => {});
       }
       return { sent: true, provider: "telegram" };
     }
@@ -1287,6 +1394,28 @@ async function sendAdminWhatsAppAlert(
         };
       }
       console.log(`[WHATSAPP] Alert sent via TextMeBot to +${targetPhone}.`);
+
+      // If a public HTTPS PDF URL is available (production), also attach the PDF document after rate-limit cooldown
+      if (
+        options?.documentUrl &&
+        /^https:\/\//i.test(options.documentUrl) &&
+        !/localhost|127\.0\.0\.1/i.test(options.documentUrl)
+      ) {
+        setTimeout(() => {
+          const docSendUrl = `https://api.textmebot.com/send.php?recipient=${encodeURIComponent(
+            `+${targetPhone}`
+          )}&apikey=${encodeURIComponent(cfg.textmebotApiKey.trim())}&document=${encodeURIComponent(
+            options.documentUrl!
+          )}&text=${encodeURIComponent(options.documentCaption || "📄 Contrato de Locação (PDF)")}`;
+          fetch(docSendUrl)
+            .then(async (r) => {
+              const t = (await r.text().catch(() => "")).replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+              console.log(`[WHATSAPP] TextMeBot PDF document dispatch (HTTP ${r.status}): ${t.slice(0, 140)}`);
+            })
+            .catch((e) => console.warn("[WHATSAPP] TextMeBot PDF dispatch error:", e?.message));
+        }, 6500);
+      }
+
       return { sent: true, provider: "textmebot", detail: cleanBody.slice(0, 120) };
     }
 
@@ -1471,6 +1600,22 @@ app.post("/api/admin/whatsapp-alerts/test", requireAdminAuth, strictApiLimiter, 
     }
   }
   return res.status(result.sent ? 200 : 400).json(result);
+});
+
+// Signed public endpoint to download a generated booking contract PDF (used by WhatsApp/Telegram document delivery)
+app.get("/api/contracts/:bookingId/pdf", (req, res) => {
+  const safeId = String(req.params.bookingId || "").replace(/[^a-zA-Z0-9_-]/g, "");
+  const token = String(req.query.token || "");
+  if (!safeId || !token || token !== signContractToken(safeId)) {
+    return res.status(403).send("Link de contrato inválido ou expirado.");
+  }
+  const filePath = path.join(contractsStorageDir, `${safeId}.pdf`);
+  if (!fs.existsSync(filePath)) {
+    return res.status(404).send("PDF do contrato não encontrado.");
+  }
+  res.setHeader("Content-Type", "application/pdf");
+  res.setHeader("Content-Disposition", `inline; filename="Contrato_Locacao_Estudio_${safeId}.pdf"`);
+  return res.sendFile(filePath);
 });
 
 // Client chat message -> triggers instant iPhone Push + WhatsApp Alert to Admin
@@ -1928,7 +2073,7 @@ app.post("/api/send-booking-email", requireAuth, strictApiLimiter, async (req, r
       console.error(`[Email] Error sending admin email to ${adminRecipients.join(", ")}:`, adminErr);
     }
 
-    // Trigger iPhone Push + WhatsApp Alert for Admin (Event 1: New Booking)
+    // Trigger iPhone Push + Full Contract WhatsApp Alert for Admin (Rule: Always send rental contract on new booking)
     sendAdminPushNotification({
       title: `📸 Nova Reserva #${bookingId} — ${clientName}`,
       body: `${date} (${timeSlot}) · R$ ${(Number(totalPrice) || 0).toFixed(2).replace(".", ",")}`,
@@ -1936,9 +2081,16 @@ app.post("/api/send-booking-email", requireAuth, strictApiLimiter, async (req, r
       tag: `booking-${bookingId}`,
     }).catch(() => {});
 
-    sendAdminWhatsAppAlert(
-      `📸 *Novo Agendamento #${bookingId} — Triângulo Estúdio*\n\nCliente: *${clientName}*\nWhatsApp: ${clientPhone || "-"}\nData: *${date}* (${timeSlot})\nValor Total: *R$ ${(Number(totalPrice) || 0).toFixed(2).replace(".", ",")}*\n\nAbrir no App Admin:\n${process.env.APP_URL || "https://trianguloestudio.online"}/admin?tab=admin-bookings`
-    ).catch(() => {});
+    const contractPdfBuffer = attachments[0]?.content instanceof Buffer ? attachments[0].content : null;
+    const contractPdfUrl = contractPdfBuffer
+      ? saveBookingContractPdfForShare(bookingId, contractPdfBuffer)
+      : null;
+    const whatsappContractText = formatWhatsAppContractMessage(req.body, contractPdfUrl);
+
+    sendAdminWhatsAppAlert(whatsappContractText, {
+      documentUrl: contractPdfUrl,
+      documentCaption: `📄 Contrato de Locação #${bookingId} — ${clientName}`,
+    }).catch(() => {});
 
     return res.json({ 
       success: clientEmailSent || adminEmailSent, 
