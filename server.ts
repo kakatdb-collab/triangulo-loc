@@ -1063,12 +1063,15 @@ app.post("/api/push/test", requireAdminAuth, strictApiLimiter, async (_req, res)
 });
 
 // =========================================================================
-// UNIFIED ADMIN WHATSAPP ALERTS (CallMeBot Free | Evolution API | Z-API)
+// UNIFIED ADMIN MESSAGING ALERTS (Telegram Free | TextMeBot | CallMeBot | Evolution | Z-API)
 // =========================================================================
 interface WhatsAppAlertConfig {
   enabled: boolean;
-  provider: "callmebot" | "evolution" | "zapi";
+  provider: "telegram" | "textmebot" | "callmebot" | "evolution" | "zapi";
   adminPhone: string;
+  telegramBotToken: string;
+  telegramChatId: string;
+  textmebotApiKey: string;
   callmebotApiKey: string;
   evolutionUrl: string;
   evolutionInstance: string;
@@ -1081,13 +1084,24 @@ interface WhatsAppAlertConfig {
 const whatsappConfigPath = path.join(process.cwd(), ".whatsapp-alerts.json");
 
 function getDefaultWhatsAppConfig(): WhatsAppAlertConfig {
-  const envProvider = (process.env.WHATSAPP_PROVIDER || "callmebot").toLowerCase();
-  const provider: WhatsAppAlertConfig["provider"] =
-    envProvider === "evolution" || envProvider === "zapi" ? envProvider : "callmebot";
+  const envProvider = (process.env.WHATSAPP_PROVIDER || "telegram").toLowerCase();
+  const allowed: WhatsAppAlertConfig["provider"][] = ["telegram", "textmebot", "callmebot", "evolution", "zapi"];
+  const provider: WhatsAppAlertConfig["provider"] = allowed.includes(envProvider as any)
+    ? (envProvider as WhatsAppAlertConfig["provider"])
+    : "telegram";
   return {
-    enabled: Boolean(process.env.CALLMEBOT_APIKEY || process.env.EVOLUTION_API_KEY || process.env.ZAPI_TOKEN),
+    enabled: Boolean(
+      process.env.TELEGRAM_BOT_TOKEN ||
+        process.env.TEXTMEBOT_APIKEY ||
+        process.env.CALLMEBOT_APIKEY ||
+        process.env.EVOLUTION_API_KEY ||
+        process.env.ZAPI_TOKEN
+    ),
     provider,
     adminPhone: (process.env.WHATSAPP_ADMIN_PHONE || "5511960623320").replace(/\D/g, ""),
+    telegramBotToken: process.env.TELEGRAM_BOT_TOKEN || "",
+    telegramChatId: process.env.TELEGRAM_CHAT_ID || "",
+    textmebotApiKey: process.env.TEXTMEBOT_APIKEY || "",
     callmebotApiKey: process.env.CALLMEBOT_APIKEY || "",
     evolutionUrl: process.env.EVOLUTION_API_URL || "",
     evolutionInstance: process.env.EVOLUTION_INSTANCE || "",
@@ -1142,11 +1156,49 @@ async function sendAdminWhatsAppAlert(message: string): Promise<{ sent: boolean;
     const cfg = await loadWhatsAppAlertConfig();
     if (!cfg.enabled) return { sent: false, error: "Alertas WhatsApp desativados." };
 
+    if (cfg.provider === "telegram") {
+      if (!cfg.telegramBotToken.trim() || !cfg.telegramChatId.trim()) {
+        return { sent: false, provider: "telegram", error: "Preencha o Bot Token e o Chat ID do Telegram." };
+      }
+      const resp = await fetch(
+        `https://api.telegram.org/bot${encodeURIComponent(cfg.telegramBotToken.trim())}/sendMessage`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            chat_id: cfg.telegramChatId.trim(),
+            text: message,
+            parse_mode: "Markdown",
+          }),
+        }
+      );
+      if (!resp.ok) {
+        const body = await resp.text().catch(() => "");
+        return { sent: false, provider: "telegram", error: `Telegram HTTP ${resp.status}: ${body.slice(0, 120)}` };
+      }
+      return { sent: true, provider: "telegram" };
+    }
+
     const cleanPhone = (cfg.adminPhone || "").replace(/\D/g, "");
     if (!cleanPhone || cleanPhone.length < 10) {
       return { sent: false, error: "Número de WhatsApp do administrador inválido." };
     }
     const targetPhone = cleanPhone.startsWith("55") ? cleanPhone : `55${cleanPhone}`;
+
+    if (cfg.provider === "textmebot") {
+      if (!cfg.textmebotApiKey.trim()) {
+        return { sent: false, provider: "textmebot", error: "TextMeBot APIKEY não configurada." };
+      }
+      const url = `https://api.textmebot.com/send.php?recipient=${encodeURIComponent(
+        `+${targetPhone}`
+      )}&apikey=${encodeURIComponent(cfg.textmebotApiKey.trim())}&text=${encodeURIComponent(message)}`;
+      const resp = await fetch(url);
+      if (!resp.ok) {
+        const body = await resp.text().catch(() => "");
+        return { sent: false, provider: "textmebot", error: `TextMeBot HTTP ${resp.status}: ${body.slice(0, 120)}` };
+      }
+      return { sent: true, provider: "textmebot" };
+    }
 
     if (cfg.provider === "callmebot") {
       if (!cfg.callmebotApiKey.trim()) {
@@ -1227,6 +1279,9 @@ app.get("/api/admin/whatsapp-alerts/config", requireAdminAuth, async (_req, res)
     enabled: cfg.enabled,
     provider: cfg.provider,
     adminPhone: cfg.adminPhone,
+    hasTelegramToken: Boolean(cfg.telegramBotToken),
+    telegramChatId: cfg.telegramChatId,
+    hasTextmebotKey: Boolean(cfg.textmebotApiKey),
     hasCallmebotKey: Boolean(cfg.callmebotApiKey),
     evolutionUrl: cfg.evolutionUrl,
     evolutionInstance: cfg.evolutionInstance,
@@ -1237,16 +1292,56 @@ app.get("/api/admin/whatsapp-alerts/config", requireAdminAuth, async (_req, res)
   });
 });
 
+app.post("/api/admin/whatsapp-alerts/telegram-detect", requireAdminAuth, strictApiLimiter, async (req, res) => {
+  const existing = await loadWhatsAppAlertConfig();
+  const token = String(req.body?.telegramBotToken || existing.telegramBotToken || "").trim();
+  if (!token) {
+    return res.status(400).json({ error: "Cole o Bot Token gerado no @BotFather primeiro." });
+  }
+  try {
+    const resp = await fetch(`https://api.telegram.org/bot${encodeURIComponent(token)}/getUpdates`);
+    const data: any = await resp.json();
+    if (!data?.ok || !Array.isArray(data.result)) {
+      return res.status(400).json({ error: "Token inválido ou não autorizado pelo Telegram." });
+    }
+    const latest = [...data.result].reverse().find((u: any) => u?.message?.chat?.id);
+    if (!latest) {
+      return res.status(404).json({
+        error: "Nenhuma mensagem recebida ainda. Abra seu bot no Telegram e clique em 'Iniciar' (/start), depois tente novamente.",
+      });
+    }
+    return res.json({
+      success: true,
+      chatId: String(latest.message.chat.id),
+      username: latest.message.chat.username || latest.message.chat.first_name || "Admin",
+    });
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || "Erro ao consultar Telegram." });
+  }
+});
+
 app.post("/api/admin/whatsapp-alerts/config", requireAdminAuth, strictApiLimiter, async (req, res) => {
   const existing = await loadWhatsAppAlertConfig();
   const body = req.body || {};
-  const nextProvider: WhatsAppAlertConfig["provider"] =
-    body.provider === "evolution" || body.provider === "zapi" ? body.provider : "callmebot";
+  const allowed: WhatsAppAlertConfig["provider"][] = ["telegram", "textmebot", "callmebot", "evolution", "zapi"];
+  const nextProvider: WhatsAppAlertConfig["provider"] = allowed.includes(body.provider)
+    ? body.provider
+    : existing.provider;
 
   const updated: WhatsAppAlertConfig = {
     enabled: typeof body.enabled === "boolean" ? body.enabled : existing.enabled,
     provider: nextProvider,
     adminPhone: String(body.adminPhone ?? existing.adminPhone).replace(/\D/g, "").slice(0, 15),
+    telegramBotToken:
+      typeof body.telegramBotToken === "string" && body.telegramBotToken.trim() !== ""
+        ? body.telegramBotToken.trim()
+        : existing.telegramBotToken,
+    telegramChatId:
+      typeof body.telegramChatId === "string" ? body.telegramChatId.trim() : existing.telegramChatId,
+    textmebotApiKey:
+      typeof body.textmebotApiKey === "string" && body.textmebotApiKey.trim() !== ""
+        ? body.textmebotApiKey.trim()
+        : existing.textmebotApiKey,
     callmebotApiKey:
       typeof body.callmebotApiKey === "string" && body.callmebotApiKey.trim() !== ""
         ? body.callmebotApiKey.trim()

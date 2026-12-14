@@ -35,11 +35,16 @@ export default function AdminPushBanner() {
   const [copiedLink, setCopiedLink] = useState<boolean>(false);
   const [showIosGuide, setShowIosGuide] = useState<boolean>(false);
 
-  // Unified WhatsApp Admin Alerts state (CallMeBot | Evolution API | Z-API)
+  // Unified Admin Alerts state (Telegram Free | TextMeBot | CallMeBot | Evolution | Z-API)
   const [showWaPanel, setShowWaPanel] = useState<boolean>(false);
   const [waEnabled, setWaEnabled] = useState<boolean>(false);
-  const [waProvider, setWaProvider] = useState<"callmebot" | "evolution" | "zapi">("callmebot");
+  const [waProvider, setWaProvider] = useState<"telegram" | "textmebot" | "callmebot" | "evolution" | "zapi">("telegram");
   const [waAdminPhone, setWaAdminPhone] = useState<string>("5511960623320");
+  const [waTelegramToken, setWaTelegramToken] = useState<string>("");
+  const [waHasTelegramToken, setWaHasTelegramToken] = useState<boolean>(false);
+  const [waTelegramChatId, setWaTelegramChatId] = useState<string>("");
+  const [waTextmebotKey, setWaTextmebotKey] = useState<string>("");
+  const [waHasTextmebotKey, setWaHasTextmebotKey] = useState<boolean>(false);
   const [waCallmebotKey, setWaCallmebotKey] = useState<string>("");
   const [waHasCallmebotKey, setWaHasCallmebotKey] = useState<boolean>(false);
   const [waEvolutionUrl, setWaEvolutionUrl] = useState<string>("");
@@ -104,10 +109,13 @@ export default function AdminPushBanner() {
         if (waRes.ok && active) {
           const d = await waRes.json();
           setWaEnabled(Boolean(d.enabled));
-          if (d.provider === "evolution" || d.provider === "zapi" || d.provider === "callmebot") {
+          if (["telegram", "textmebot", "callmebot", "evolution", "zapi"].includes(d.provider)) {
             setWaProvider(d.provider);
           }
           if (d.adminPhone) setWaAdminPhone(d.adminPhone);
+          setWaHasTelegramToken(Boolean(d.hasTelegramToken));
+          setWaTelegramChatId(d.telegramChatId || "");
+          setWaHasTextmebotKey(Boolean(d.hasTextmebotKey));
           setWaHasCallmebotKey(Boolean(d.hasCallmebotKey));
           setWaEvolutionUrl(d.evolutionUrl || "");
           setWaEvolutionInstance(d.evolutionInstance || "");
@@ -236,6 +244,34 @@ export default function AdminPushBanner() {
     }
   };
 
+  const handleDetectTelegramChatId = async () => {
+    setWaBusy(true);
+    setWaStatusMsg("");
+    try {
+      const idToken = await auth.currentUser?.getIdToken().catch(() => undefined);
+      const res = await fetch("/api/admin/whatsapp-alerts/telegram-detect", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
+        },
+        body: JSON.stringify({ telegramBotToken: waTelegramToken }),
+      });
+      const data = await res.json();
+      if (res.ok && data.chatId) {
+        setWaTelegramChatId(data.chatId);
+        setWaEnabled(true);
+        setWaStatusMsg(`✅ Chat ID detectado (${data.chatId} · ${data.username})! Agora clique em Salvar Configuração.`);
+      } else {
+        setWaStatusMsg(`⚠️ ${data.error || "Não foi possível detectar o Chat ID."}`);
+      }
+    } catch (err: any) {
+      setWaStatusMsg("⚠️ Erro ao detectar Chat ID: " + err?.message);
+    } finally {
+      setWaBusy(false);
+    }
+  };
+
   const handleSaveWhatsAppConfig = async () => {
     setWaBusy(true);
     setWaStatusMsg("");
@@ -251,6 +287,9 @@ export default function AdminPushBanner() {
           enabled: waEnabled,
           provider: waProvider,
           adminPhone: waAdminPhone,
+          telegramBotToken: waTelegramToken,
+          telegramChatId: waTelegramChatId,
+          textmebotApiKey: waTextmebotKey,
           callmebotApiKey: waCallmebotKey,
           evolutionUrl: waEvolutionUrl,
           evolutionInstance: waEvolutionInstance,
@@ -261,14 +300,18 @@ export default function AdminPushBanner() {
         }),
       });
       if (res.ok) {
+        if (waTelegramToken.trim()) setWaHasTelegramToken(true);
+        if (waTextmebotKey.trim()) setWaHasTextmebotKey(true);
         if (waCallmebotKey.trim()) setWaHasCallmebotKey(true);
         if (waEvolutionKey.trim()) setWaHasEvolutionKey(true);
         if (waZapiToken.trim()) setWaHasZapiToken(true);
+        setWaTelegramToken("");
+        setWaTextmebotKey("");
         setWaCallmebotKey("");
         setWaEvolutionKey("");
         setWaZapiToken("");
         setWaZapiClientToken("");
-        setWaStatusMsg("✅ Configuração de alertas WhatsApp salva! Clique em 'Testar WhatsApp' para validar.");
+        setWaStatusMsg("✅ Configuração de alertas salva! Clique em 'Testar Alerta' para validar.");
       } else {
         const d = await res.json().catch(() => ({}));
         setWaStatusMsg("⚠️ Erro ao salvar: " + (d.error || res.statusText));
@@ -317,7 +360,9 @@ export default function AdminPushBanner() {
   const needsIosInstall = isIOS && !isStandalone;
   const waConfigured =
     waEnabled &&
-    ((waProvider === "callmebot" && waHasCallmebotKey) ||
+    ((waProvider === "telegram" && waHasTelegramToken && Boolean(waTelegramChatId)) ||
+      (waProvider === "textmebot" && waHasTextmebotKey) ||
+      (waProvider === "callmebot" && waHasCallmebotKey) ||
       (waProvider === "evolution" && waHasEvolutionKey && Boolean(waEvolutionUrl)) ||
       (waProvider === "zapi" && waHasZapiToken && Boolean(waZapiInstanceId)));
 
@@ -450,10 +495,12 @@ export default function AdminPushBanner() {
           </div>
 
           {/* Provider Switcher */}
-          <div className="grid grid-cols-3 gap-2">
+          <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
             {(
               [
-                { id: "callmebot", label: "CallMeBot (Grátis)" },
+                { id: "telegram", label: "Telegram (Grátis ★)" },
+                { id: "textmebot", label: "TextMeBot (Whats)" },
+                { id: "callmebot", label: "CallMeBot" },
                 { id: "evolution", label: "Evolution API" },
                 { id: "zapi", label: "Z-API" },
               ] as const
@@ -462,7 +509,7 @@ export default function AdminPushBanner() {
                 key={opt.id}
                 type="button"
                 onClick={() => setWaProvider(opt.id)}
-                className={`py-2 px-2.5 rounded-lg border font-mono text-[11px] font-bold transition-colors cursor-pointer ${
+                className={`py-2 px-2 rounded-lg border font-mono text-[10px] font-bold transition-colors cursor-pointer ${
                   waProvider === opt.id
                     ? "bg-emerald-500/15 border-emerald-500/50 text-emerald-300"
                     : "bg-stone-900 border-white/10 text-zinc-400 hover:text-white"
@@ -473,19 +520,110 @@ export default function AdminPushBanner() {
             ))}
           </div>
 
-          {/* Admin Phone */}
-          <div>
-            <label className="text-[10px] font-mono uppercase text-zinc-400 block mb-1">
-              Seu WhatsApp para receber os alertas (DDI + DDD + Número)
-            </label>
-            <input
-              type="tel"
-              value={waAdminPhone}
-              onChange={(e) => setWaAdminPhone(e.target.value)}
-              placeholder="5511960623320"
-              className="w-full bg-stone-900 border border-white/15 rounded-lg px-3 py-2 text-xs font-mono text-white focus:outline-none focus:border-emerald-400"
-            />
-          </div>
+          {/* Admin Phone (WhatsApp providers only) */}
+          {waProvider !== "telegram" && (
+            <div>
+              <label className="text-[10px] font-mono uppercase text-zinc-400 block mb-1">
+                Seu WhatsApp para receber os alertas (DDI + DDD + Número)
+              </label>
+              <input
+                type="tel"
+                value={waAdminPhone}
+                onChange={(e) => setWaAdminPhone(e.target.value)}
+                placeholder="5511960623320"
+                className="w-full bg-stone-900 border border-white/15 rounded-lg px-3 py-2 text-xs font-mono text-white focus:outline-none focus:border-emerald-400"
+              />
+            </div>
+          )}
+
+          {waProvider === "telegram" && (
+            <div className="space-y-2.5">
+              <div className="bg-stone-900/90 border border-white/10 rounded-lg p-3 space-y-1.5 text-[11px] text-zinc-300">
+                <span className="font-mono text-[10px] uppercase font-bold text-sky-300 block">
+                  ⚡ Telegram Bot — 100% Grátis, Oficial, Instantâneo e NUNCA lota:
+                </span>
+                <p>
+                  1. Abra o <a href="https://t.me/BotFather" target="_blank" rel="noopener noreferrer" className="text-sky-400 underline font-bold">@BotFather</a> no Telegram, envie <code className="text-emerald-300">/newbot</code> e copie o <strong>Token</strong>.
+                </p>
+                <p>
+                  2. Abra o seu novo bot no Telegram e clique em <strong>Iniciar (/start)</strong>.
+                </p>
+                <p>
+                  3. Cole o Token abaixo e clique em <strong>Detectar meu Chat ID</strong>!
+                </p>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <div>
+                  <label className="text-[10px] font-mono uppercase text-zinc-400 block mb-1">
+                    Telegram Bot Token {waHasTelegramToken ? "(✓ salvo)" : ""}
+                  </label>
+                  <input
+                    type="password"
+                    value={waTelegramToken}
+                    onChange={(e) => setWaTelegramToken(e.target.value)}
+                    placeholder={waHasTelegramToken ? "•••••••• (salvo)" : "Ex: 7123456:AAH..."}
+                    className="w-full bg-stone-900 border border-white/15 rounded-lg px-3 py-2 text-xs font-mono text-white focus:outline-none focus:border-sky-400"
+                  />
+                </div>
+                <div>
+                  <label className="text-[10px] font-mono uppercase text-zinc-400 block mb-1">
+                    Seu Chat ID
+                  </label>
+                  <div className="flex gap-1.5">
+                    <input
+                      type="text"
+                      value={waTelegramChatId}
+                      onChange={(e) => setWaTelegramChatId(e.target.value)}
+                      placeholder="Ex: 123456789"
+                      className="flex-1 bg-stone-900 border border-white/15 rounded-lg px-3 py-2 text-xs font-mono text-white focus:outline-none focus:border-sky-400"
+                    />
+                    <button
+                      type="button"
+                      disabled={waBusy}
+                      onClick={handleDetectTelegramChatId}
+                      className="bg-sky-600 hover:bg-sky-500 text-white text-[10px] font-mono font-bold px-2.5 py-2 rounded-lg shrink-0 cursor-pointer disabled:opacity-50"
+                    >
+                      Detectar ID
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {waProvider === "textmebot" && (
+            <div className="space-y-2.5">
+              <div className="bg-stone-900/90 border border-white/10 rounded-lg p-3 space-y-1.5 text-[11px] text-zinc-300">
+                <span className="font-mono text-[10px] uppercase font-bold text-amber-300 block">
+                  💬 TextMeBot (WhatsApp alternativo ao CallMeBot):
+                </span>
+                <p>
+                  Solicite sua APIKEY no site oficial e vincule seu WhatsApp pelo link recebido no e-mail:
+                </p>
+                <a
+                  href="https://www.textmebot.com/#lepopup-NewApiKey"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 mt-1 bg-emerald-600/20 hover:bg-emerald-600/30 text-emerald-300 border border-emerald-500/35 px-3 py-1.5 rounded-md font-mono text-[10px] font-bold transition-colors"
+                >
+                  <ExternalLink size={12} />
+                  <span>Solicitar APIKEY no TextMeBot</span>
+                </a>
+              </div>
+              <div>
+                <label className="text-[10px] font-mono uppercase text-zinc-400 block mb-1">
+                  TextMeBot APIKEY {waHasTextmebotKey ? "(✓ já salva)" : ""}
+                </label>
+                <input
+                  type="password"
+                  value={waTextmebotKey}
+                  onChange={(e) => setWaTextmebotKey(e.target.value)}
+                  placeholder={waHasTextmebotKey ? "••••••••" : "Cole sua TextMeBot APIKEY"}
+                  className="w-full bg-stone-900 border border-white/15 rounded-lg px-3 py-2 text-xs font-mono text-white focus:outline-none focus:border-emerald-400"
+                />
+              </div>
+            </div>
+          )}
 
           {/* Provider-specific fields */}
           {waProvider === "callmebot" && (
