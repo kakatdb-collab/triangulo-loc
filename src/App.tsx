@@ -57,16 +57,23 @@ export default function App() {
   const [paymentNotice, setPaymentNotice] = useState<string | null>(null);
 
   const normalizedPath = typeof window !== "undefined" ? window.location.pathname.replace(/\/+$/, "") || "/" : "/";
+  const isAdminAppRoute = normalizedPath === "/admin" || normalizedPath.startsWith("/admin/");
+  const initialAdminTab =
+    typeof window !== "undefined" ? new URLSearchParams(window.location.search).get("tab") || undefined : undefined;
   const activeLanding = SEO_LANDING_ROUTES[normalizedPath] || null;
 
   useEffect(() => {
+    if (isAdminAppRoute) {
+      document.title = "Triângulo Admin • App do Estúdio";
+      return;
+    }
     if (!activeLanding) return;
     document.title = activeLanding.title;
     const metaDesc = document.querySelector('meta[name="description"]');
     if (metaDesc) metaDesc.setAttribute("content", activeLanding.description);
     const canonical = document.querySelector('link[rel="canonical"]');
     if (canonical) canonical.setAttribute("href", `https://trianguloestudio.online${normalizedPath}`);
-  }, [activeLanding, normalizedPath]);
+  }, [activeLanding, normalizedPath, isAdminAppRoute]);
 
   // Handle InfinitePay redirect notice (actual payment confirmation is validated server-side via webhook)
   useEffect(() => {
@@ -114,6 +121,29 @@ export default function App() {
       element.scrollIntoView({ behavior: "smooth" });
     }
   };
+
+  if (isAdminAppRoute) {
+    return (
+      <div className="bg-stone-950 min-h-[100dvh] text-white">
+        <Suspense
+          fallback={
+            <div className="min-h-[100dvh] flex items-center justify-center bg-stone-950 text-zinc-400 font-mono text-xs uppercase tracking-widest">
+              Carregando Triângulo Admin...
+            </div>
+          }
+        >
+          <CustomerPanel
+            isOpen={true}
+            standaloneAppMode={true}
+            initialTab={initialAdminTab}
+            onClose={() => {
+              window.location.href = "/";
+            }}
+          />
+        </Suspense>
+      </div>
+    );
+  }
 
   return (
     <div className="bg-[#181818] min-h-screen text-white overflow-x-hidden selection:bg-brand-red selection:text-white transition-colors duration-300">

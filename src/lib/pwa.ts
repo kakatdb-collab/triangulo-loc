@@ -1,39 +1,27 @@
 /**
- * Progressive Web App (PWA) Manager
- * Handles Service Worker registration and install prompts
+ * Progressive Web App (PWA) & iOS 16.4+ Web Push Manager
+ * Follows the ios-pwa-webpush skill: registers /sw.js cleanly (fetch bypasses localhost HMR),
+ * detects iOS standalone mode, converts VAPID keys synchronously, and clears app badges.
  */
 
 let deferredPrompt: any = null;
 
 export function registerServiceWorker() {
   if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
-    // On localhost, unregister stale service workers so live edits always appear immediately
-    const isLocalhost = window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
-    if (isLocalhost) {
-      navigator.serviceWorker.getRegistrations().then((regs) => {
-        regs.forEach((reg) => reg.unregister());
-      });
-      if ('caches' in window) {
-        caches.keys().then((keys) => keys.forEach((k) => caches.delete(k)));
-      }
-      return;
-    }
-
     window.addEventListener('load', () => {
       navigator.serviceWorker
-        .register('/sw.js')
+        .register('/sw.js', { scope: '/' })
         .then((reg) => {
-          console.log('[PWA] Service Worker registrado com sucesso. Escopo:', reg.scope);
+          console.log('[PWA] Service Worker v3 registrado. Escopo:', reg.scope);
         })
         .catch((err) => {
-          console.warn('[PWA] Falha na instalação do Service Worker:', err);
+          console.warn('[PWA] Falha ao registrar Service Worker:', err);
         });
     });
 
     window.addEventListener('beforeinstallprompt', (e: Event) => {
       e.preventDefault();
       deferredPrompt = e;
-      // Dispatch custom event if UI wants to display an "Install App" button
       window.dispatchEvent(new CustomEvent('pwa-installable'));
     });
   }
@@ -48,11 +36,9 @@ export function promptPwaInstall(): Promise<boolean> {
     deferredPrompt.prompt();
     deferredPrompt.userChoice.then((choiceResult: { outcome: string }) => {
       if (choiceResult.outcome === 'accepted') {
-        console.log('[PWA] Usuário aceitou instalar o app');
         deferredPrompt = null;
         resolve(true);
       } else {
-        console.log('[PWA] Usuário recusou a instalação');
         resolve(false);
       }
     });
@@ -61,4 +47,38 @@ export function promptPwaInstall(): Promise<boolean> {
 
 export function isPwaInstallable(): boolean {
   return deferredPrompt !== null;
+}
+
+export function isIOSDevice(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  return (
+    /iPad|iPhone|iPod/.test(navigator.userAgent) ||
+    (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)
+  );
+}
+
+export function isStandalonePwa(): boolean {
+  if (typeof window === 'undefined') return false;
+  return (
+    window.matchMedia?.('(display-mode: standalone)').matches ||
+    (window.navigator as any).standalone === true
+  );
+}
+
+export function urlBase64ToUint8Array(base64String: string): Uint8Array<ArrayBuffer> {
+  const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
+  const base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
+  const rawData = window.atob(base64);
+  const buffer = new ArrayBuffer(rawData.length);
+  const outputArray = new Uint8Array(buffer);
+  for (let i = 0; i < rawData.length; ++i) {
+    outputArray[i] = rawData.charCodeAt(i);
+  }
+  return outputArray;
+}
+
+export function clearAppBadge() {
+  if (typeof navigator !== 'undefined' && typeof (navigator as any).clearAppBadge === 'function') {
+    (navigator as any).clearAppBadge().catch(() => {});
+  }
 }

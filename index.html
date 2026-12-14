@@ -2,7 +2,21 @@
 <html lang="pt-BR">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="Triângulo Admin" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/icons/apple-touch-icon-180.png" />
+    <script>
+      (function () {
+        if (window.location.pathname.indexOf('/admin') === 0) {
+          var l = document.createElement('link');
+          l.rel = 'manifest';
+          l.href = '/manifest-admin.json';
+          document.head.appendChild(l);
+        }
+      })();
+    </script>
     
     <!-- Canonical URL -->
     <link rel="canonical" href="https://trianguloestudio.online/" />

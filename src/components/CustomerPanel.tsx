@@ -25,6 +25,7 @@ import { VitalMetricLog } from "../lib/vitals";
 import { Booking, Equipment, SeoSettings } from "../types";
 import RentalContractModal from "./RentalContractModal";
 import AdminAnalyticsDashboard from "./AdminAnalyticsDashboard";
+import AdminPushBanner from "./AdminPushBanner";
 import { AdminSeoSettings, DEFAULT_SEO_SETTINGS } from "./AdminSeoSettings";
 import { sanitizeText, sanitizeEmail, sanitizePhone, sanitizeCpfCnpj, isSuspiciousInput } from "../lib/sanitize";
 import { formatVideoEmbedUrl } from "../lib/videoUtils";
@@ -238,9 +239,19 @@ interface CustomerPanelProps {
   // Allows pre-selecting a booking to pay signal
   initialBookingToPay?: Booking | null;
   onPaymentSuccess?: () => void;
+  // Dedicated iPhone/PWA standalone /admin app mode
+  standaloneAppMode?: boolean;
+  initialTab?: string;
 }
 
-export default function CustomerPanel({ isOpen, onClose, initialBookingToPay, onPaymentSuccess }: CustomerPanelProps) {
+export default function CustomerPanel({
+  isOpen,
+  onClose,
+  initialBookingToPay,
+  onPaymentSuccess,
+  standaloneAppMode = false,
+  initialTab,
+}: CustomerPanelProps) {
   // Auth state
   const [user, setUser] = useState<FirebaseUser | null>(null);
   const [role, setRole] = useState<"client" | "admin">("client");
@@ -1028,6 +1039,15 @@ export default function CustomerPanel({ isOpen, onClose, initialBookingToPay, on
 
     return () => unsubAdminChat();
   }, [adminSelectedUserId, role]);
+
+  // Sync deep-linked initialTab (e.g., from iPhone Push Notification click /admin?tab=admin-chat)
+  useEffect(() => {
+    if (role === "admin" && initialTab) {
+      setActiveTab(initialTab);
+      if (initialTab === "admin-bookings") setBookingsSubTab("bookings");
+      if (initialTab === "admin-analytics") setBookingsSubTab("analytics");
+    }
+  }, [role, initialTab]);
 
   // Load public studio media (photos/videos) & branding for both Clients and Admins when panel opens
   useEffect(() => {
@@ -2696,14 +2716,14 @@ export default function CustomerPanel({ isOpen, onClose, initialBookingToPay, on
 
           {/* Slide-over or Fullscreen panel container */}
           <motion.div
-            initial={{ x: "100%" }}
-            animate={{ x: 0 }}
-            exit={{ x: "100%" }}
+            initial={standaloneAppMode ? { opacity: 0 } : { x: "100%" }}
+            animate={standaloneAppMode ? { opacity: 1 } : { x: 0 }}
+            exit={standaloneAppMode ? { opacity: 0 } : { x: "100%" }}
             transition={{ type: "spring", damping: 25, stiffness: 200 }}
             className={cn(
               "z-50 flex flex-col bg-stone-950 text-left overflow-hidden transition-all duration-300",
-              isFullScreen
-                ? "fixed inset-0 w-full h-full border-none"
+              standaloneAppMode || isFullScreen
+                ? "fixed inset-0 w-full h-[100dvh] border-none pt-[env(safe-area-inset-top)]"
                 : "fixed right-0 top-0 bottom-0 ml-auto w-full max-w-5xl border-l border-white/10 shadow-2xl"
             )}
           >
@@ -3263,7 +3283,8 @@ export default function CustomerPanel({ isOpen, onClose, initialBookingToPay, on
                   )}
 
                   {/* TAB CONTENTS */}
-                  <div className="flex-1 p-6 overflow-y-auto space-y-6">
+                  <div className={cn("flex-1 p-4 sm:p-6 overflow-y-auto space-y-6", role === "admin" ? "pb-24 lg:pb-6" : "")}>
+                    {role === "admin" && <AdminPushBanner />}
                     
                     {/* CLIENT: MY BOOKINGS & SIGNED CONTRACT */}
                     {activeTab === "bookings" && (
@@ -4220,6 +4241,23 @@ export default function CustomerPanel({ isOpen, onClose, initialBookingToPay, on
                             text: cleanText,
                             createdAt: new Date().toISOString()
                           }));
+                          // Trigger instant iPhone Push Notification to Admin
+                          auth.currentUser
+                            ?.getIdToken()
+                            .then((idToken) =>
+                              fetch("/api/push/notify-chat", {
+                                method: "POST",
+                                headers: {
+                                  "Content-Type": "application/json",
+                                  Authorization: `Bearer ${idToken}`,
+                                },
+                                body: JSON.stringify({
+                                  senderName: cleanSenderName,
+                                  text: cleanText,
+                                }),
+                              })
+                            )
+                            .catch(() => {});
                           setNewMsg("");
                         }} className="flex gap-2 mt-3">
                           <input type="text" value={newMsg} onChange={(e) => setNewMsg(e.target.value)} placeholder="Digite sua mensagem para a gerência..." className="flex-1 bg-stone-950 border border-white/10 px-3 py-2 rounded text-xs text-white focus:outline-none" />
@@ -6923,6 +6961,47 @@ export default function CustomerPanel({ isOpen, onClose, initialBookingToPay, on
                 </div>
               )}
             </div>
+
+            {/* Native iOS-Style Bottom Tab Bar for Admin Mobile/iPhone App */}
+            {user && role === "admin" && (
+              <nav
+                aria-label="Barra Inferior App Admin"
+                className="lg:hidden shrink-0 bg-stone-950/95 backdrop-blur-lg border-t border-white/10 px-2 pt-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] grid grid-cols-5 gap-1 z-30"
+              >
+                {[
+                  { id: "admin-bookings", label: "Agenda", icon: Calendar },
+                  { id: "admin-chat", label: "Chat", icon: MessageSquare },
+                  { id: "admin-analytics", label: "Métricas", icon: BarChart2 },
+                  { id: "admin-coupons", label: "Promoções", icon: Sparkles },
+                  { id: "admin-users", label: "Clientes", icon: Users },
+                ].map((tab) => {
+                  const Icon = tab.icon;
+                  const active =
+                    (tab.id === "admin-bookings" && activeTab === "admin-bookings" && bookingsSubTab === "bookings") ||
+                    (tab.id === "admin-analytics" &&
+                      (activeTab === "admin-analytics" || (activeTab === "admin-bookings" && bookingsSubTab === "analytics"))) ||
+                    activeTab === tab.id;
+                  return (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      onClick={() => {
+                        setActiveTab(tab.id);
+                        if (tab.id === "admin-bookings") setBookingsSubTab("bookings");
+                        if (tab.id === "admin-analytics") setBookingsSubTab("analytics");
+                      }}
+                      className={cn(
+                        "flex flex-col items-center justify-center gap-0.5 py-1.5 rounded-lg text-[10px] font-medium transition-colors cursor-pointer",
+                        active ? "text-brand-red bg-brand-red/10" : "text-zinc-400 hover:text-white"
+                      )}
+                    >
+                      <Icon size={17} strokeWidth={1.75} aria-hidden="true" />
+                      <span>{tab.label}</span>
+                    </button>
+                  );
+                })}
+              </nav>
+            )}
           </motion.div>
 
           {/* Rental Contract Modal with high z-index overlay */}

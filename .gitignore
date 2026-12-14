@@ -8,3 +8,5 @@ coverage/
 !.env.example
 backups/
 uploads/
+.vapid-keys.json
+.push-subs.json

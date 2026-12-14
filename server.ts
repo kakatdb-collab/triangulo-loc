@@ -12,6 +12,7 @@ import dotenv from "dotenv";
 import rateLimit from "express-rate-limit";
 import { jsPDF } from "jspdf";
 import sharp from "sharp";
+import * as webpush from "web-push";
 import { initializeApp as initFirebaseApp, getApps as getFirebaseApps } from "firebase/app";
 import { getFirestore as getFirebaseDb, doc, updateDoc, getDoc, setDoc, collection, query, where, getDocs } from "firebase/firestore";
 
@@ -808,6 +809,14 @@ app.post("/api/waitlist/notify", strictApiLimiter, async (req, res) => {
     console.warn("[WAITLIST] Email notification deferred:", mailErr);
   }
 
+  // Trigger iPhone Push Notification for Admin
+  sendAdminPushNotification({
+    title: `🔔 Lista de Espera — ${String(name || "Interessado").slice(0, 40)}`,
+    body: `Quer ${String(date)} (${String(timeSlot || "-")}) · WhatsApp: ${String(phone || "-")}`,
+    url: "/admin?tab=admin-bookings",
+    tag: `waitlist-${Date.now()}`,
+  }).catch(() => {});
+
   return res.json({ success: true });
 });
 
@@ -859,6 +868,210 @@ app.post("/api/bookings/post-session-email", requireAdminAuth, strictApiLimiter,
     console.warn("[POST-SESSION] Email send failed:", err?.message || err);
     return res.status(500).json({ error: err?.message || "Falha ao enviar e-mail pós-sessão." });
   }
+});
+
+// =========================================================================
+// iOS & DESKTOP WEB PUSH NOTIFICATIONS (VAPID + Admin Subscriptions)
+// Works natively on iPhone (iOS 16.4+ installed via "Adicionar à Tela de Início")
+// =========================================================================
+interface StoredPushSub {
+  endpoint: string;
+  keys: { p256dh: string; auth: string };
+  userEmail: string;
+  deviceLabel?: string;
+  createdAt: string;
+}
+
+const vapidKeysPath = path.join(process.cwd(), ".vapid-keys.json");
+const pushSubsPath = path.join(process.cwd(), ".push-subs.json");
+let cachedVapidKeys: { publicKey: string; privateKey: string } | null = null;
+
+function getOrInitVapidKeys(): { publicKey: string; privateKey: string } {
+  if (cachedVapidKeys) return cachedVapidKeys;
+
+  const envPub = (process.env.VAPID_PUBLIC_KEY || "").trim();
+  const envPriv = (process.env.VAPID_PRIVATE_KEY || "").trim();
+  if (envPub && envPriv) {
+    cachedVapidKeys = { publicKey: envPub, privateKey: envPriv };
+  } else if (fs.existsSync(vapidKeysPath)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(vapidKeysPath, "utf8"));
+      if (parsed.publicKey && parsed.privateKey) {
+        cachedVapidKeys = { publicKey: parsed.publicKey, privateKey: parsed.privateKey };
+      }
+    } catch {}
+  }
+
+  if (!cachedVapidKeys) {
+    const generated = webpush.generateVAPIDKeys();
+    cachedVapidKeys = { publicKey: generated.publicKey, privateKey: generated.privateKey };
+    try {
+      fs.writeFileSync(vapidKeysPath, JSON.stringify(cachedVapidKeys, null, 2), "utf8");
+    } catch {}
+  }
+
+  webpush.setVapidDetails(
+    `mailto:${process.env.ADMIN_EMAIL || "contato@triangulofotoclub.com.br"}`,
+    cachedVapidKeys.publicKey,
+    cachedVapidKeys.privateKey
+  );
+  return cachedVapidKeys;
+}
+
+async function loadAdminPushSubscriptions(): Promise<StoredPushSub[]> {
+  try {
+    const db = getServerDb();
+    if (db) {
+      const snap = await getDoc(doc(db, "site_settings", "admin_push_subscriptions"));
+      if (snap.exists() && Array.isArray(snap.data().items)) {
+        return snap.data().items as StoredPushSub[];
+      }
+    }
+  } catch {}
+
+  if (fs.existsSync(pushSubsPath)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(pushSubsPath, "utf8"));
+      if (Array.isArray(parsed)) return parsed;
+    } catch {}
+  }
+  return [];
+}
+
+async function saveAdminPushSubscriptions(subs: StoredPushSub[]): Promise<void> {
+  try {
+    fs.writeFileSync(pushSubsPath, JSON.stringify(subs, null, 2), "utf8");
+  } catch {}
+  try {
+    const db = getServerDb();
+    if (db) {
+      await setDoc(
+        doc(db, "site_settings", "admin_push_subscriptions"),
+        { items: subs, updatedAt: new Date().toISOString() },
+        { merge: true }
+      );
+    }
+  } catch (err) {
+    console.warn("[PUSH] Could not sync subscriptions to Firestore:", err);
+  }
+}
+
+async function sendAdminPushNotification(payload: {
+  title: string;
+  body: string;
+  url?: string;
+  tag?: string;
+}): Promise<{ sent: number; failed: number }> {
+  try {
+    getOrInitVapidKeys();
+    const subs = await loadAdminPushSubscriptions();
+    if (!subs.length) return { sent: 0, failed: 0 };
+
+    const message = JSON.stringify({
+      title: payload.title,
+      body: payload.body,
+      url: payload.url || "/admin",
+      tag: payload.tag || "triangulo-admin",
+      icon: "/icons/icon-192.png",
+      badge: "/icons/icon-192.png",
+    });
+
+    const validSubs: StoredPushSub[] = [];
+    let sent = 0;
+    let failed = 0;
+
+    await Promise.all(
+      subs.map(async (sub) => {
+        try {
+          await webpush.sendNotification(
+            { endpoint: sub.endpoint, keys: sub.keys },
+            message,
+            { TTL: 60 * 60, urgency: "high" }
+          );
+          validSubs.push(sub);
+          sent += 1;
+        } catch (err: any) {
+          failed += 1;
+          const statusCode = err?.statusCode || 0;
+          if (statusCode !== 404 && statusCode !== 410) {
+            validSubs.push(sub);
+          }
+        }
+      })
+    );
+
+    if (validSubs.length !== subs.length) {
+      await saveAdminPushSubscriptions(validSubs);
+    }
+    return { sent, failed };
+  } catch (err) {
+    console.warn("[PUSH] Error broadcasting push notification:", err);
+    return { sent: 0, failed: 0 };
+  }
+}
+
+app.get("/api/push/vapid-public-key", requireAdminAuth, (_req, res) => {
+  const keys = getOrInitVapidKeys();
+  return res.json({ publicKey: keys.publicKey });
+});
+
+app.post("/api/push/subscribe", requireAdminAuth, strictApiLimiter, async (req, res) => {
+  const authUser = (req as any).authUser as { uid: string; email: string };
+  const { subscription, deviceLabel } = req.body || {};
+  if (!subscription?.endpoint || !subscription?.keys?.p256dh || !subscription?.keys?.auth) {
+    return res.status(400).json({ error: "Assinatura Push inválida." });
+  }
+  const current = await loadAdminPushSubscriptions();
+  const next: StoredPushSub[] = [
+    {
+      endpoint: String(subscription.endpoint),
+      keys: {
+        p256dh: String(subscription.keys.p256dh),
+        auth: String(subscription.keys.auth),
+      },
+      userEmail: authUser.email,
+      deviceLabel: String(deviceLabel || "iPhone / Navegador").slice(0, 80),
+      createdAt: new Date().toISOString(),
+    },
+    ...current.filter((s) => s.endpoint !== subscription.endpoint),
+  ].slice(0, 15);
+  await saveAdminPushSubscriptions(next);
+  return res.json({ success: true, totalDevices: next.length });
+});
+
+app.post("/api/push/unsubscribe", requireAdminAuth, async (req, res) => {
+  const { endpoint } = req.body || {};
+  if (!endpoint) return res.json({ success: true });
+  const current = await loadAdminPushSubscriptions();
+  const next = current.filter((s) => s.endpoint !== endpoint);
+  await saveAdminPushSubscriptions(next);
+  return res.json({ success: true, totalDevices: next.length });
+});
+
+app.post("/api/push/test", requireAdminAuth, strictApiLimiter, async (_req, res) => {
+  const result = await sendAdminPushNotification({
+    title: "🔔 Triângulo Admin Conectado!",
+    body: "Push ativo neste aparelho. Você receberá alertas de reservas, sinais pagos, chat e cancelamentos.",
+    url: "/admin?tab=admin-bookings",
+    tag: "triangulo-test",
+  });
+  return res.json({ success: result.sent > 0, ...result });
+});
+
+// Client chat message -> triggers instant iPhone Push to Admin
+app.post("/api/push/notify-chat", requireAuth, strictApiLimiter, async (req, res) => {
+  const authUser = (req as any).authUser as { uid: string; email: string };
+  const { senderName, text } = req.body || {};
+  const preview = String(text || "").trim().slice(0, 140);
+  if (!preview) return res.json({ success: false });
+
+  await sendAdminPushNotification({
+    title: `💬 Nova mensagem de ${String(senderName || authUser.email).slice(0, 60)}`,
+    body: preview,
+    url: "/admin?tab=admin-chat",
+    tag: `chat-${authUser.uid}`,
+  });
+  return res.json({ success: true });
 });
 
 // Admin Backup & Daily Export API Endpoints
@@ -923,6 +1136,15 @@ app.get("/api/admin/download-backup/:filename", requireAdminAuth, (req, res) => 
   } catch (err: any) {
     return res.status(500).send("Erro ao transferir backup");
   }
+});
+
+// Serve Service Worker with strict no-cache headers (required by iOS 16.4+ Safari Web Push)
+app.get("/sw.js", (_req, res) => {
+  const swPath = path.join(process.cwd(), "public", "sw.js");
+  res.setHeader("Content-Type", "application/javascript; charset=utf-8");
+  res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
+  res.setHeader("Service-Worker-Allowed", "/");
+  return res.sendFile(swPath);
 });
 
 // Explicit routes for SEO & GEO engines
@@ -1284,6 +1506,14 @@ app.post("/api/send-booking-email", requireAuth, strictApiLimiter, async (req, r
       console.error(`[Email] Error sending admin email to ${adminRecipients.join(", ")}:`, adminErr);
     }
 
+    // Trigger iPhone Push Notification for Admin (Event 1: New Booking)
+    sendAdminPushNotification({
+      title: `📸 Nova Reserva #${bookingId} — ${clientName}`,
+      body: `${date} (${timeSlot}) · R$ ${(Number(totalPrice) || 0).toFixed(2).replace(".", ",")}`,
+      url: "/admin?tab=admin-bookings",
+      tag: `booking-${bookingId}`,
+    }).catch(() => {});
+
     return res.json({ 
       success: clientEmailSent || adminEmailSent, 
       clientEmailSent,
@@ -1585,6 +1815,14 @@ app.post("/api/send-cancelled-booking-email", requireAuth, strictApiLimiter, asy
         html: adminHtml,
       });
     }
+
+    // Trigger iPhone Push Notification for Admin (Event 3: Cancellation)
+    sendAdminPushNotification({
+      title: `⚠️ Reserva Cancelada #${bookingId}`,
+      body: `${clientName || "Cliente"} · ${date} (${timeSlot}) liberado na agenda`,
+      url: "/admin?tab=admin-bookings",
+      tag: `cancel-${bookingId}`,
+    }).catch(() => {});
 
     return res.json({ success: true, message: "Aviso de cancelamento de reserva enviado ao administrador e cliente." });
   } catch (error: any) {
@@ -1999,6 +2237,14 @@ const handleInfinitePayWebhook = async (req: express.Request, res: express.Respo
 
           // Só envia e-mail de aprovação quando o pagamento foi realmente aprovado
           if (isApproved) {
+            // Trigger iPhone Push Notification for Admin (Event 1: Deposit Paid)
+            sendAdminPushNotification({
+              title: `💰 Sinal Pago! Reserva #${bookingId}`,
+              body: `${bookingData.clientName || "Cliente"} confirmou pagamento via InfinitePay (${bookingData.date || ""})`,
+              url: "/admin?tab=admin-bookings",
+              tag: `paid-${bookingId}`,
+            }).catch(() => {});
+
             try {
               const transporter = getSMTPTransporter();
               const adminEmail = process.env.ADMIN_EMAIL || process.env.SMTP_USER || "contato@triangulofotoclub.com.br";
