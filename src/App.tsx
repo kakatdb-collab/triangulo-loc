@@ -16,6 +16,7 @@ import PromotionsShowcase from "./components/PromotionsShowcase";
 import ProductionsShowcase from "./components/ProductionsShowcase";
 import WhatsAppFloat from "./components/WhatsAppFloat";
 import ScrollProgressBar from "./components/ScrollProgressBar";
+import InstallAppPrompt from "./components/InstallAppPrompt";
 import { Booking } from "./types";
 
 const SEO_LANDING_ROUTES: Record<string, { title: string; description: string; badge: string; headline: string; ctaHref: string; ctaLabel: string }> = {
@@ -141,6 +142,7 @@ export default function App() {
             }}
           />
         </Suspense>
+        <InstallAppPrompt isAdminRoute={true} />
       </div>
     );
   }
@@ -270,6 +272,9 @@ export default function App() {
 
       {/* Smart Floating WhatsApp Button */}
       <WhatsAppFloat />
+
+      {/* Smart Mobile App Install Suggestion (iPhone Safari + Android/Desktop 1-click) */}
+      <InstallAppPrompt isAdminRoute={false} />
     </div>
   );
 }
