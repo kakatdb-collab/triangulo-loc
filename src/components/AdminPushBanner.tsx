@@ -501,13 +501,13 @@ export default function AdminPushBanner() {
                   2. O bot responderá em segundos com sua <strong>APIKEY</strong>. Cole abaixo, marque <em>Ativar</em> e salve!
                 </p>
                 <a
-                  href="https://wa.me/34644718199?text=I%20allow%20callmebot%20to%20send%20me%20messages"
+                  href="https://wa.me/34663636929?text=I%20allow%20callmebot%20to%20send%20me%20messages"
                   target="_blank"
                   rel="noopener noreferrer"
                   className="inline-flex items-center gap-1.5 mt-1 bg-emerald-600/20 hover:bg-emerald-600/30 text-emerald-300 border border-emerald-500/35 px-3 py-1.5 rounded-md font-mono text-[10px] font-bold transition-colors"
                 >
                   <ExternalLink size={12} />
-                  <span>Abrir WhatsApp e Pegar Minha APIKEY Grátis</span>
+                  <span>Abrir WhatsApp (+34 663 63 69 29) e Pegar Minha APIKEY Grátis</span>
                 </a>
               </div>
               <div>
