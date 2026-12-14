@@ -196,7 +196,14 @@ export default function AdminPushBanner() {
       }
     } catch (err: any) {
       console.error("[PUSH] Subscribe error:", err);
-      setStatusMsg("Não foi possível ativar Push: " + (err?.message || "verifique se está em HTTPS/Tela de Início"));
+      const rawMsg = String(err?.message || "");
+      if (rawMsg.toLowerCase().includes("push service not available")) {
+        setStatusMsg(
+          "Este navegador embutido não tem serviço de Push. Abra /admin no Safari do iPhone (Tela de Início em HTTPS) ou no Chrome/Safari real do Mac para ativar Push."
+        );
+      } else {
+        setStatusMsg("Não foi possível ativar Push: " + (rawMsg || "verifique se está em HTTPS/Tela de Início"));
+      }
     } finally {
       setBusy(false);
     }

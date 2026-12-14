@@ -1216,14 +1216,19 @@ async function sendAdminWhatsAppAlert(
       )}&apikey=${encodeURIComponent(cfg.textmebotApiKey.trim())}&text=${encodeURIComponent(message)}`;
       const resp = await fetch(url);
       const bodyText = await resp.text().catch(() => "");
-      if (!resp.ok || /error|invalid|not linked|expired|failed/i.test(bodyText)) {
+      const cleanBody = bodyText.replace(/<[^>]+>/g, " ").replace(/&emsp;/g, " ").replace(/\s+/g, " ").trim();
+      const isFailure =
+        !resp.ok ||
+        /error|invalid|not linked|expired|failed|dont have|don't have|addphone|not connected|scan qr/i.test(cleanBody) ||
+        !/success|sent|queued|ok/i.test(cleanBody);
+      if (isFailure) {
         return {
           sent: false,
           provider: "textmebot",
-          error: `TextMeBot: ${bodyText.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim().slice(0, 180) || `HTTP ${resp.status}`}`,
+          error: `TextMeBot: ${cleanBody.slice(0, 200) || `HTTP ${resp.status}`}`,
         };
       }
-      return { sent: true, provider: "textmebot", detail: bodyText.replace(/<[^>]+>/g, " ").trim().slice(0, 120) };
+      return { sent: true, provider: "textmebot", detail: cleanBody.slice(0, 120) };
     }
 
     if (cfg.provider === "callmebot") {
