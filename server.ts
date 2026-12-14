@@ -1170,10 +1170,13 @@ async function saveWhatsAppAlertConfig(cfg: WhatsAppAlertConfig): Promise<void> 
   }
 }
 
-async function sendAdminWhatsAppAlert(message: string): Promise<{ sent: boolean; provider?: string; error?: string }> {
+async function sendAdminWhatsAppAlert(
+  message: string,
+  options?: { forceTest?: boolean }
+): Promise<{ sent: boolean; provider?: string; error?: string; detail?: string }> {
   try {
     const cfg = await loadWhatsAppAlertConfig();
-    if (!cfg.enabled) return { sent: false, error: "Alertas WhatsApp desativados." };
+    if (!cfg.enabled && !options?.forceTest) return { sent: false, error: "Alertas WhatsApp desativados." };
 
     if (cfg.provider === "telegram") {
       if (!cfg.telegramBotToken.trim() || !cfg.telegramChatId.trim()) {
@@ -1212,11 +1215,15 @@ async function sendAdminWhatsAppAlert(message: string): Promise<{ sent: boolean;
         `+${targetPhone}`
       )}&apikey=${encodeURIComponent(cfg.textmebotApiKey.trim())}&text=${encodeURIComponent(message)}`;
       const resp = await fetch(url);
-      if (!resp.ok) {
-        const body = await resp.text().catch(() => "");
-        return { sent: false, provider: "textmebot", error: `TextMeBot HTTP ${resp.status}: ${body.slice(0, 120)}` };
+      const bodyText = await resp.text().catch(() => "");
+      if (!resp.ok || /error|invalid|not linked|expired|failed/i.test(bodyText)) {
+        return {
+          sent: false,
+          provider: "textmebot",
+          error: `TextMeBot: ${bodyText.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim().slice(0, 180) || `HTTP ${resp.status}`}`,
+        };
       }
-      return { sent: true, provider: "textmebot" };
+      return { sent: true, provider: "textmebot", detail: bodyText.replace(/<[^>]+>/g, " ").trim().slice(0, 120) };
     }
 
     if (cfg.provider === "callmebot") {
@@ -1387,7 +1394,8 @@ app.post("/api/admin/whatsapp-alerts/config", requireAdminAuth, strictApiLimiter
 
 app.post("/api/admin/whatsapp-alerts/test", requireAdminAuth, strictApiLimiter, async (_req, res) => {
   const result = await sendAdminWhatsAppAlert(
-    "🔔 *Triângulo Estúdio — Teste de Alerta WhatsApp*\n\nConexão ativa! Você receberá aqui alertas automáticos de:\n• 📸 Novas reservas e sinais pagos\n• 💬 Mensagens de clientes no Chat\n• ⚠️ Cancelamentos e Lista de Espera"
+    "🔔 *Triângulo Estúdio — Teste de Alerta WhatsApp*\n\nConexão ativa! Você receberá aqui alertas automáticos de:\n• 📸 Novas reservas e sinais pagos\n• 💬 Mensagens de clientes no Chat\n• ⚠️ Cancelamentos e Lista de Espera",
+    { forceTest: true }
   );
   return res.status(result.sent ? 200 : 400).json(result);
 });

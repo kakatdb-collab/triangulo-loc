@@ -281,6 +281,16 @@ export default function AdminPushBanner() {
   const handleSaveWhatsAppConfig = async () => {
     setWaBusy(true);
     setWaStatusMsg("");
+    const hasNewKey = Boolean(
+      waTelegramToken.trim() ||
+        waTextmebotKey.trim() ||
+        waCallmebotKey.trim() ||
+        waEvolutionKey.trim() ||
+        waZapiToken.trim()
+    );
+    const nextEnabled = hasNewKey ? true : waEnabled;
+    if (hasNewKey && !waEnabled) setWaEnabled(true);
+
     try {
       const idToken = await auth.currentUser?.getIdToken().catch(() => undefined);
       const res = await fetch("/api/admin/whatsapp-alerts/config", {
@@ -290,7 +300,7 @@ export default function AdminPushBanner() {
           ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
         },
         body: JSON.stringify({
-          enabled: waEnabled,
+          enabled: nextEnabled,
           provider: waProvider,
           adminPhone: waAdminPhone,
           telegramBotToken: waTelegramToken,
@@ -489,15 +499,18 @@ export default function AdminPushBanner() {
             <span className="font-mono text-[11px] uppercase font-bold text-emerald-400">
               💬 Bot de Alertas no WhatsApp do Administrador
             </span>
-            <label className="inline-flex items-center gap-2 cursor-pointer select-none">
-              <input
-                type="checkbox"
-                checked={waEnabled}
-                onChange={(e) => setWaEnabled(e.target.checked)}
-                className="accent-emerald-500 w-3.5 h-3.5"
-              />
-              <span className="text-zinc-200 font-medium">Ativar envios automáticos</span>
-            </label>
+            <button
+              type="button"
+              onClick={() => setWaEnabled((prev) => !prev)}
+              className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-full border font-mono text-[11px] font-bold transition-colors cursor-pointer ${
+                waEnabled
+                  ? "bg-emerald-500/20 border-emerald-500/50 text-emerald-300"
+                  : "bg-stone-900 border-white/15 text-zinc-400 hover:text-white"
+              }`}
+            >
+              <span className={`w-2 h-2 rounded-full ${waEnabled ? "bg-emerald-400" : "bg-zinc-500"}`} />
+              <span>{waEnabled ? "Envios Automáticos: ATIVADO" : "Envios Automáticos: DESATIVADO (Clique para ativar)"}</span>
+            </button>
           </div>
 
           {/* Provider Switcher */}
