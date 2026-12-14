@@ -1139,37 +1139,83 @@ function getDefaultWhatsAppConfig(): WhatsAppAlertConfig {
   };
 }
 
-async function loadWhatsAppAlertConfig(): Promise<WhatsAppAlertConfig> {
+async function loadWhatsAppAlertConfig(): Promise<WhatsAppAlertConfig & { updatedAt?: string }> {
   const defaults = getDefaultWhatsAppConfig();
+  let remoteCfg: (Partial<WhatsAppAlertConfig> & { updatedAt?: string }) | null = null;
+  let localCfg: (Partial<WhatsAppAlertConfig> & { updatedAt?: string }) | null = null;
+
   try {
     const db = getServerDb();
     if (db) {
       const snap = await getDoc(doc(db, "site_settings", "whatsapp_alerts"));
       if (snap.exists()) {
-        return { ...defaults, ...(snap.data() as Partial<WhatsAppAlertConfig>) };
+        remoteCfg = snap.data() as Partial<WhatsAppAlertConfig> & { updatedAt?: string };
       }
     }
   } catch {}
 
   if (fs.existsSync(whatsappConfigPath)) {
     try {
-      const parsed = JSON.parse(fs.readFileSync(whatsappConfigPath, "utf8"));
-      return { ...defaults, ...parsed };
+      localCfg = JSON.parse(fs.readFileSync(whatsappConfigPath, "utf8"));
     } catch {}
   }
+
+  if (localCfg && remoteCfg) {
+    const localTime = Date.parse(localCfg.updatedAt || "") || 0;
+    const remoteTime = Date.parse(remoteCfg.updatedAt || "") || 0;
+    const merged = localTime >= remoteTime
+      ? { ...defaults, ...remoteCfg, ...localCfg }
+      : { ...defaults, ...localCfg, ...remoteCfg };
+    return merged;
+  }
+
+  if (localCfg) return { ...defaults, ...localCfg };
+  if (remoteCfg) return { ...defaults, ...remoteCfg };
   return defaults;
 }
 
-async function saveWhatsAppAlertConfig(cfg: WhatsAppAlertConfig): Promise<void> {
+async function saveWhatsAppAlertConfig(
+  cfg: WhatsAppAlertConfig,
+  adminIdToken?: string
+): Promise<void> {
+  const payloadWithTimestamp = { ...cfg, updatedAt: new Date().toISOString() };
   try {
-    fs.writeFileSync(whatsappConfigPath, JSON.stringify(cfg, null, 2), "utf8");
+    fs.writeFileSync(whatsappConfigPath, JSON.stringify(payloadWithTimestamp, null, 2), "utf8");
   } catch {}
+
+  // Persist to Firestore authenticated as the admin user (so Firestore rules allow write)
+  if (adminIdToken && firebaseConfig?.projectId) {
+    try {
+      const dbId = (firebaseConfig as any).firestoreDatabaseId || "(default)";
+      const docUrl = `https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/${dbId}/documents/site_settings/whatsapp_alerts`;
+      const fields: Record<string, any> = {};
+      for (const [k, v] of Object.entries(payloadWithTimestamp)) {
+        if (typeof v === "boolean") fields[k] = { booleanValue: v };
+        else if (typeof v === "string") fields[k] = { stringValue: v };
+      }
+      const patchRes = await fetch(docUrl, {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${adminIdToken}`,
+        },
+        body: JSON.stringify({ fields }),
+      });
+      if (patchRes.ok) {
+        console.log("[WHATSAPP] Config persisted to Firestore (enabled=" + cfg.enabled + ", provider=" + cfg.provider + ").");
+        return;
+      }
+    } catch (err) {
+      console.warn("[WHATSAPP] Firestore REST persist failed, trying SDK fallback:", err);
+    }
+  }
+
   try {
     const db = getServerDb();
     if (db) {
       await setDoc(
         doc(db, "site_settings", "whatsapp_alerts"),
-        { ...cfg, updatedAt: new Date().toISOString() },
+        payloadWithTimestamp,
         { merge: true }
       );
     }
@@ -1184,7 +1230,10 @@ async function sendAdminWhatsAppAlert(
 ): Promise<{ sent: boolean; provider?: string; error?: string; detail?: string }> {
   try {
     const cfg = await loadWhatsAppAlertConfig();
-    if (!cfg.enabled && !options?.forceTest) return { sent: false, error: "Alertas WhatsApp desativados." };
+    if (!cfg.enabled && !options?.forceTest) {
+      console.log(`[WHATSAPP] Alert skipped (enabled=false, provider=${cfg.provider}).`);
+      return { sent: false, error: "Alertas WhatsApp desativados." };
+    }
 
     if (cfg.provider === "telegram") {
       if (!cfg.telegramBotToken.trim() || !cfg.telegramChatId.trim()) {
@@ -1230,12 +1279,14 @@ async function sendAdminWhatsAppAlert(
         /error|invalid|not linked|expired|failed|dont have|don't have|addphone|not connected|scan qr/i.test(cleanBody) ||
         !/success|sent|queued|ok/i.test(cleanBody);
       if (isFailure) {
+        console.warn(`[WHATSAPP] TextMeBot failed: ${cleanBody.slice(0, 200) || `HTTP ${resp.status}`}`);
         return {
           sent: false,
           provider: "textmebot",
           error: `TextMeBot: ${cleanBody.slice(0, 200) || `HTTP ${resp.status}`}`,
         };
       }
+      console.log(`[WHATSAPP] Alert sent via TextMeBot to +${targetPhone}.`);
       return { sent: true, provider: "textmebot", detail: cleanBody.slice(0, 120) };
     }
 
@@ -1401,15 +1452,24 @@ app.post("/api/admin/whatsapp-alerts/config", requireAdminAuth, strictApiLimiter
         : existing.zapiClientToken,
   };
 
-  await saveWhatsAppAlertConfig(updated);
+  const adminIdToken = (req.headers.authorization || "").replace(/^Bearer\s+/i, "").trim() || undefined;
+  await saveWhatsAppAlertConfig(updated, adminIdToken);
   return res.json({ success: true, provider: updated.provider, enabled: updated.enabled });
 });
 
-app.post("/api/admin/whatsapp-alerts/test", requireAdminAuth, strictApiLimiter, async (_req, res) => {
+app.post("/api/admin/whatsapp-alerts/test", requireAdminAuth, strictApiLimiter, async (req, res) => {
   const result = await sendAdminWhatsAppAlert(
     "🔔 *Triângulo Estúdio — Teste de Alerta WhatsApp*\n\nConexão ativa! Você receberá aqui alertas automáticos de:\n• 📸 Novas reservas e sinais pagos\n• 💬 Mensagens de clientes no Chat\n• ⚠️ Cancelamentos e Lista de Espera",
     { forceTest: true }
   );
+  // If test succeeded, ensure enabled=true is persisted so live booking/chat alerts fire immediately
+  if (result.sent) {
+    const existing = await loadWhatsAppAlertConfig();
+    if (!existing.enabled) {
+      const adminIdToken = (req.headers.authorization || "").replace(/^Bearer\s+/i, "").trim() || undefined;
+      await saveWhatsAppAlertConfig({ ...existing, enabled: true }, adminIdToken);
+    }
+  }
   return res.status(result.sent ? 200 : 400).json(result);
 });
 
