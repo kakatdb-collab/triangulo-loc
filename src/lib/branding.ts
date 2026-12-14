@@ -13,12 +13,13 @@ export interface BrandingSettings {
   appleTouchIconUrl?: string;
 }
 
-export const FALLBACK_LOGO_URL = "/logo-triangulo.svg";
+export const FALLBACK_LOGO_URL = "/logo-oficial.png";
 
 export const DEFAULT_BRANDING: BrandingSettings = {
-  logoUrl: "/logo-triangulo.svg",
-  contractLogoUrl: "/logo-triangulo.svg",
-  faviconUrl: "/favicon.svg",
+  logoUrl: "/logo-oficial.png",
+  contractLogoUrl: "/logo-oficial.png",
+  faviconUrl: "/icons/favicon-64.png?v=2",
+  appleTouchIconUrl: "/icons/apple-touch-icon-180.png?v=2",
 };
 
 export function applyFaviconToDocument(faviconUrl: string, appleTouchIconUrl?: string) {
