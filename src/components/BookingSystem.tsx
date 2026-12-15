@@ -1004,6 +1004,15 @@ export default function BookingSystem({ selectedSpaceId, setSelectedSpaceId }: B
             clientEmail: newBooking.clientEmail,
             clientName: newBooking.clientName,
             clientPhone: newBooking.clientPhone,
+            clientCpfCnpj: newBooking.clientCpfCnpj,
+            clientCep: newBooking.clientCep,
+            clientAddress: newBooking.clientAddress,
+            clientAddressNum: newBooking.clientAddressNum,
+            clientAddressComp: newBooking.clientAddressComp,
+            clientAddressBairro: newBooking.clientAddressBairro,
+            clientAddressCidade: newBooking.clientAddressCidade,
+            clientAddressUF: newBooking.clientAddressUF,
+            notes: newBooking.notes,
             bookingId: newBooking.id,
             spaceName: newBooking.spaceName,
             date: newBooking.date,
@@ -1021,6 +1030,18 @@ export default function BookingSystem({ selectedSpaceId, setSelectedSpaceId }: B
         }
       } catch (err) {
         console.error("Email notification dispatch error:", err);
+      }
+
+      // 4b. Mark 30-day credit balance as consumed if applied
+      if (pricing.creditDiscount > 0 && pricing.activeCredit) {
+        fetch("/api/credits/consume", {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({
+            creditId: pricing.activeCredit.id,
+            bookingId: newBooking.id,
+          }),
+        }).catch(() => {});
       }
 
       // 5. Automatically evaluate "Indique e Ganhe" & "Fidelidade 10h" rewards (sends emails to user + admin)
@@ -1047,6 +1068,7 @@ export default function BookingSystem({ selectedSpaceId, setSelectedSpaceId }: B
       setSelectedTimeSlot("");
       setSelectedEquipIds([]);
       setSelectedAddonIds([]);
+      setSelectedBgColors([]);
       setApplyCreditBalance(false);
       setClientName("");
       setClientEmail("");

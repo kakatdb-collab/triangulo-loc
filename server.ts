@@ -16,6 +16,8 @@ import sharp from "sharp";
 import * as webpush from "web-push";
 import { initializeApp as initFirebaseApp, getApps as getFirebaseApps } from "firebase/app";
 import { getFirestore as getFirebaseDb, doc, updateDoc, getDoc, setDoc, collection, query, where, getDocs } from "firebase/firestore";
+import { initializeApp as initAdminApp, getApps as getAdminApps } from "firebase-admin/app";
+import { getFirestore as getAdminFirestore } from "firebase-admin/firestore";
 
 dotenv.config();
 
@@ -35,6 +37,111 @@ function getServerDb() {
   return firebaseConfig.firestoreDatabaseId 
     ? getFirebaseDb(app, firebaseConfig.firestoreDatabaseId) 
     : getFirebaseDb(app);
+}
+
+// Cloud Run / Service-Account Firebase Admin Firestore (bypasses client security rules safely on backend)
+let cachedAdminDb: ReturnType<typeof getAdminFirestore> | null | undefined;
+function getOptionalAdminDb() {
+  if (cachedAdminDb !== undefined) return cachedAdminDb;
+  const hasServerCredentials = Boolean(
+    process.env.K_SERVICE ||
+      process.env.GOOGLE_CLOUD_PROJECT ||
+      (process.env.GOOGLE_APPLICATION_CREDENTIALS && fs.existsSync(process.env.GOOGLE_APPLICATION_CREDENTIALS))
+  );
+  if (!hasServerCredentials || !firebaseConfig?.projectId) {
+    cachedAdminDb = null;
+    return null;
+  }
+  try {
+    const adminApp =
+      getAdminApps().length === 0
+        ? initAdminApp({ projectId: firebaseConfig.projectId })
+        : getAdminApps()[0]!;
+    const dbId = firebaseConfig.firestoreDatabaseId || "(default)";
+    cachedAdminDb = getAdminFirestore(adminApp, dbId);
+    return cachedAdminDb;
+  } catch (err) {
+    console.warn("[ADMIN DB] Fallback mode (no ADC):", err);
+    cachedAdminDb = null;
+    return null;
+  }
+}
+
+// Authenticated Firestore REST helpers (work in every environment using caller's Bearer ID Token)
+function toFirestoreRestValue(val: any): any {
+  if (val === null || val === undefined) return { nullValue: null };
+  if (typeof val === "boolean") return { booleanValue: val };
+  if (typeof val === "number") {
+    return Number.isInteger(val) ? { integerValue: String(val) } : { doubleValue: val };
+  }
+  if (typeof val === "string") return { stringValue: val };
+  if (Array.isArray(val)) {
+    return { arrayValue: { values: val.map((item) => toFirestoreRestValue(item)) } };
+  }
+  if (typeof val === "object") {
+    const fields: Record<string, any> = {};
+    for (const [k, v] of Object.entries(val)) {
+      if (v !== undefined) fields[k] = toFirestoreRestValue(v);
+    }
+    return { mapValue: { fields } };
+  }
+  return { stringValue: String(val) };
+}
+
+function fromFirestoreRestValue(field: any): any {
+  if (!field || typeof field !== "object") return undefined;
+  if ("stringValue" in field) return field.stringValue;
+  if ("booleanValue" in field) return Boolean(field.booleanValue);
+  if ("integerValue" in field) return Number(field.integerValue);
+  if ("doubleValue" in field) return Number(field.doubleValue);
+  if ("nullValue" in field) return null;
+  if ("arrayValue" in field) {
+    return (field.arrayValue?.values || []).map((v: any) => fromFirestoreRestValue(v));
+  }
+  if ("mapValue" in field) {
+    const out: Record<string, any> = {};
+    for (const [k, v] of Object.entries(field.mapValue?.fields || {})) {
+      out[k] = fromFirestoreRestValue(v);
+    }
+    return out;
+  }
+  return undefined;
+}
+
+async function firestoreRestGetDoc(docPath: string, idToken?: string): Promise<Record<string, any> | null> {
+  if (!firebaseConfig?.projectId) return null;
+  const dbId = firebaseConfig.firestoreDatabaseId || "(default)";
+  const url = `https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/${dbId}/documents/${docPath}`;
+  const resp = await fetch(url, {
+    headers: idToken ? { Authorization: `Bearer ${idToken}` } : {},
+  });
+  if (!resp.ok) return null;
+  const json: any = await resp.json();
+  if (!json?.fields) return null;
+  const out: Record<string, any> = {};
+  for (const [k, v] of Object.entries(json.fields)) {
+    out[k] = fromFirestoreRestValue(v);
+  }
+  return out;
+}
+
+async function firestoreRestPatchDoc(docPath: string, data: Record<string, any>, idToken?: string): Promise<boolean> {
+  if (!firebaseConfig?.projectId || !idToken) return false;
+  const dbId = firebaseConfig.firestoreDatabaseId || "(default)";
+  const url = `https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/${dbId}/documents/${docPath}`;
+  const fields: Record<string, any> = {};
+  for (const [k, v] of Object.entries(data)) {
+    if (v !== undefined) fields[k] = toFirestoreRestValue(v);
+  }
+  const resp = await fetch(url, {
+    method: "PATCH",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${idToken}`,
+    },
+    body: JSON.stringify({ fields }),
+  });
+  return resp.ok;
 }
 
 const app = express();
@@ -104,18 +211,22 @@ async function requireAuth(req: express.Request, res: express.Response, next: ex
     return res.status(401).json({ error: "Token de autenticação inválido ou expirado." });
   }
   (req as any).authUser = verified;
+  (req as any).idToken = token;
   next();
 }
 
-async function isVerifiedAdmin(verified: { uid: string; email: string }): Promise<boolean> {
+async function isVerifiedAdmin(verified: { uid: string; email: string }, idToken?: string): Promise<boolean> {
   if (ADMIN_EMAILS.has(verified.email)) return true;
   const envAdmin = (process.env.ADMIN_EMAIL || "").toLowerCase();
   if (envAdmin && envAdmin.split(",").map((s) => s.trim()).includes(verified.email)) return true;
   try {
-    const db = getServerDb();
-    if (db) {
-      const snap = await getDoc(doc(db, "users", verified.uid));
-      if (snap.exists() && snap.data()?.role === "admin") return true;
+    const adminDb = getOptionalAdminDb();
+    if (adminDb) {
+      const snap = await adminDb.collection("users").doc(verified.uid).get();
+      if (snap.exists && snap.data()?.role === "admin") return true;
+    } else if (idToken) {
+      const userDoc = await firestoreRestGetDoc(`users/${verified.uid}`, idToken);
+      if (userDoc?.role === "admin") return true;
     }
   } catch {}
   return false;
@@ -131,11 +242,12 @@ async function requireAdminAuth(req: express.Request, res: express.Response, nex
   if (!verified) {
     return res.status(401).json({ error: "Sessão expirada ou falha ao validar token Firebase. Faça login novamente." });
   }
-  const adminAllowed = await isVerifiedAdmin(verified);
+  const adminAllowed = await isVerifiedAdmin(verified, token);
   if (!adminAllowed) {
     return res.status(403).json({ error: `Acesso restrito a administradores (${verified.email}).` });
   }
   (req as any).authUser = verified;
+  (req as any).idToken = token;
   next();
 }
 
@@ -634,8 +746,9 @@ app.post("/api/promotions/reward-email", requireAdminAuth, strictApiLimiter, asy
 app.post("/api/promotions/process-booking-rewards", requireAuth, strictApiLimiter, async (req, res) => {
   const authUser = (req as any).authUser as { uid: string; email: string };
   const { bookingId, clientName, durationHours } = req.body || {};
+  const adminDb = getOptionalAdminDb();
   const db = getServerDb();
-  if (!db) {
+  if (!adminDb && !db) {
     return res.json({ success: false, rewards: [] });
   }
 
@@ -644,6 +757,18 @@ app.post("/api/promotions/process-booking-rewards", requireAuth, strictApiLimite
 
   const appendGlobalCoupon = async (code: string, label: string) => {
     try {
+      if (adminDb) {
+        const couponsRef = adminDb.collection("site_settings").doc("coupons");
+        const snap = await couponsRef.get();
+        const currentItems = snap.exists && Array.isArray(snap.data()?.items) ? snap.data()!.items : [];
+        const nextItems = [
+          { code, type: "fixed", value: 100, label, active: true },
+          ...currentItems.filter((c: any) => c.code !== code),
+        ];
+        await couponsRef.set({ items: nextItems, updatedAt: new Date().toISOString() }, { merge: true });
+        return;
+      }
+      if (!db) return;
       const couponsRef = doc(db, "site_settings", "coupons");
       const snap = await getDoc(couponsRef);
       const currentItems = snap.exists() && Array.isArray(snap.data().items) ? snap.data().items : [];
@@ -659,50 +784,51 @@ app.post("/api/promotions/process-booking-rewards", requireAuth, strictApiLimite
 
   // A) Check pending "Indique e Ganhe" referrals matching this friend's email
   try {
-    const refQuery = query(
-      collection(db, "referrals"),
-      where("friendEmail", "==", normalizedClientEmail),
-      where("status", "==", "pending")
-    );
-    const refSnap = await getDocs(refQuery);
-    for (const refDoc of refSnap.docs) {
-      const refData = refDoc.data();
-      if (refData.referrerUid === authUser.uid) continue; // block self-referral
-      const code = `INDICA-${Math.random().toString(36).substring(2, 7).toUpperCase()}`;
-      const nowIso = new Date().toISOString();
+    if (adminDb) {
+      const refSnap = await adminDb
+        .collection("referrals")
+        .where("friendEmail", "==", normalizedClientEmail)
+        .where("status", "==", "pending")
+        .get();
+      for (const refDoc of refSnap.docs) {
+        const refData = refDoc.data();
+        if (refData.referrerUid === authUser.uid) continue;
+        const code = `INDICA-${Math.random().toString(36).substring(2, 7).toUpperCase()}`;
+        const nowIso = new Date().toISOString();
 
-      await setDoc(doc(db, "reward_coupons", code), {
-        id: code,
-        code,
-        userId: refData.referrerUid,
-        userEmail: refData.referrerEmail,
-        userName: refData.referrerName || "Cliente",
-        source: "referral",
-        value: 100,
-        label: `1h Grátis — Indique e Ganhe (${normalizedClientEmail})`,
-        active: true,
-        used: false,
-        friendEmail: normalizedClientEmail,
-        createdAt: nowIso,
-      });
+        await adminDb.collection("reward_coupons").doc(code).set({
+          id: code,
+          code,
+          userId: refData.referrerUid,
+          userEmail: refData.referrerEmail,
+          userName: refData.referrerName || "Cliente",
+          source: "referral",
+          value: 100,
+          label: `1h Grátis — Indique e Ganhe (${normalizedClientEmail})`,
+          active: true,
+          used: false,
+          friendEmail: normalizedClientEmail,
+          createdAt: nowIso,
+        });
 
-      await updateDoc(refDoc.ref, {
-        status: "rewarded",
-        rewardCouponCode: code,
-        triggeredByBookingId: bookingId || "",
-        rewardedAt: nowIso,
-      });
+        await refDoc.ref.update({
+          status: "rewarded",
+          rewardCouponCode: code,
+          triggeredByBookingId: bookingId || "",
+          rewardedAt: nowIso,
+        });
 
-      await appendGlobalCoupon(code, `1h Grátis Indicação (${refData.referrerName || refData.referrerEmail})`);
-      await sendPromotionRewardEmails({
-        userEmail: refData.referrerEmail,
-        userName: refData.referrerName || "Cliente",
-        couponCode: code,
-        source: "referral",
-        friendEmail: normalizedClientEmail,
-      });
+        await appendGlobalCoupon(code, `1h Grátis Indicação (${refData.referrerName || refData.referrerEmail})`);
+        await sendPromotionRewardEmails({
+          userEmail: refData.referrerEmail,
+          userName: refData.referrerName || "Cliente",
+          couponCode: code,
+          source: "referral",
+          friendEmail: normalizedClientEmail,
+        });
 
-      rewardsIssued.push({ source: "referral", code, userEmail: refData.referrerEmail });
+        rewardsIssued.push({ source: "referral", code, userEmail: refData.referrerEmail });
+      }
     }
   } catch (err) {
     console.warn("[PROMOTIONS] Referral check skipped:", err);
@@ -710,54 +836,58 @@ app.post("/api/promotions/process-booking-rewards", requireAuth, strictApiLimite
 
   // B) Check "Fidelidade 10h" milestone for the booking user
   try {
-    const userBookingsSnap = await getDocs(query(collection(db, "bookings"), where("userId", "==", authUser.uid)));
-    let totalHours = 0;
-    userBookingsSnap.forEach((bDoc) => {
-      const b = bDoc.data();
-      if (b.status !== "Cancelada") {
-        totalHours += Number(b.durationHours) || 0;
+    if (adminDb) {
+      const userBookingsSnap = await adminDb.collection("bookings").where("userId", "==", authUser.uid).get();
+      let totalHours = 0;
+      userBookingsSnap.forEach((bDoc) => {
+        const b = bDoc.data();
+        if (b.status !== "Cancelada") {
+          totalHours += Number(b.durationHours) || 0;
+        }
+      });
+      if (totalHours === 0 && durationHours) {
+        totalHours = Number(durationHours) || 0;
       }
-    });
-    if (totalHours === 0 && durationHours) {
-      totalHours = Number(durationHours) || 0;
-    }
 
-    const earnedCycles = Math.floor(totalHours / 10);
-    if (earnedCycles > 0) {
-      const existingSnap = await getDocs(
-        query(collection(db, "reward_coupons"), where("userId", "==", authUser.uid), where("source", "==", "loyalty_10h"))
-      );
-      const alreadyIssued = existingSnap.size;
-      if (earnedCycles > alreadyIssued) {
-        const milestoneHours = earnedCycles * 10;
-        const code = `FID10H-${Math.random().toString(36).substring(2, 7).toUpperCase()}`;
-        const nowIso = new Date().toISOString();
+      const earnedCycles = Math.floor(totalHours / 10);
+      if (earnedCycles > 0) {
+        const existingSnap = await adminDb
+          .collection("reward_coupons")
+          .where("userId", "==", authUser.uid)
+          .where("source", "==", "loyalty_10h")
+          .get();
+        const alreadyIssued = existingSnap.size;
+        if (earnedCycles > alreadyIssued) {
+          const milestoneHours = earnedCycles * 10;
+          const code = `FID10H-${Math.random().toString(36).substring(2, 7).toUpperCase()}`;
+          const nowIso = new Date().toISOString();
 
-        await setDoc(doc(db, "reward_coupons", code), {
-          id: code,
-          code,
-          userId: authUser.uid,
-          userEmail: normalizedClientEmail,
-          userName: clientName || normalizedClientEmail,
-          source: "loyalty_10h",
-          value: 100,
-          label: `1h Grátis — Fidelidade ${milestoneHours}h`,
-          active: true,
-          used: false,
-          milestoneHours,
-          createdAt: nowIso,
-        });
+          await adminDb.collection("reward_coupons").doc(code).set({
+            id: code,
+            code,
+            userId: authUser.uid,
+            userEmail: normalizedClientEmail,
+            userName: clientName || normalizedClientEmail,
+            source: "loyalty_10h",
+            value: 100,
+            label: `1h Grátis — Fidelidade ${milestoneHours}h`,
+            active: true,
+            used: false,
+            milestoneHours,
+            createdAt: nowIso,
+          });
 
-        await appendGlobalCoupon(code, `1h Grátis Fidelidade ${milestoneHours}h (${clientName || normalizedClientEmail})`);
-        await sendPromotionRewardEmails({
-          userEmail: normalizedClientEmail,
-          userName: clientName || "Cliente",
-          couponCode: code,
-          source: "loyalty_10h",
-          milestoneHours,
-        });
+          await appendGlobalCoupon(code, `1h Grátis Fidelidade ${milestoneHours}h (${clientName || normalizedClientEmail})`);
+          await sendPromotionRewardEmails({
+            userEmail: normalizedClientEmail,
+            userName: clientName || "Cliente",
+            couponCode: code,
+            source: "loyalty_10h",
+            milestoneHours,
+          });
 
-        rewardsIssued.push({ source: "loyalty_10h", code, userEmail: normalizedClientEmail });
+          rewardsIssued.push({ source: "loyalty_10h", code, userEmail: normalizedClientEmail });
+        }
       }
     }
   } catch (err) {
@@ -767,7 +897,43 @@ app.post("/api/promotions/process-booking-rewards", requireAuth, strictApiLimite
   return res.json({ success: true, rewards: rewardsIssued });
 });
 
-// 4. Waitlist notification for occupied time slots
+  // Consume 30-day cancellation credit balance upon booking checkout
+  app.post("/api/credits/consume", requireAuth, strictApiLimiter, async (req, res) => {
+    const authUser = (req as any).authUser as { uid: string; email: string };
+    const { creditId, bookingId } = req.body || {};
+    if (!creditId) return res.status(400).json({ error: "creditId obrigatório." });
+
+    try {
+      const adminDb = getOptionalAdminDb();
+      if (adminDb) {
+        const ref = adminDb.collection("site_settings").doc("client_credits");
+        const snap = await ref.get();
+        const items: any[] = snap.exists && Array.isArray(snap.data()?.items) ? snap.data()!.items : [];
+        let changed = false;
+        const nextItems = items.map((c) => {
+          if (c?.id === creditId && String(c?.userEmail || "").toLowerCase() === authUser.email && !c.used) {
+            changed = true;
+            return {
+              ...c,
+              used: true,
+              usedAt: new Date().toISOString(),
+              usedByBookingId: String(bookingId || "").slice(0, 60),
+            };
+          }
+          return c;
+        });
+        if (changed) {
+          await ref.set({ items: nextItems, updatedAt: new Date().toISOString() }, { merge: true });
+        }
+        return res.json({ success: true, consumed: changed });
+      }
+    } catch (err) {
+      console.warn("[CREDITS] Could not mark credit consumed:", err);
+    }
+    return res.json({ success: true, consumed: false });
+  });
+
+  // 4. Waitlist notification for occupied time slots
 app.post("/api/waitlist/notify", strictApiLimiter, async (req, res) => {
   const { name, email, phone, date, timeSlot, durationHours } = req.body || {};
   if (!email || !date) {
@@ -941,13 +1107,18 @@ function getOrInitVapidKeys(): { publicKey: string; privateKey: string } {
   return cachedVapidKeys;
 }
 
-async function loadAdminPushSubscriptions(): Promise<StoredPushSub[]> {
+async function loadAdminPushSubscriptions(adminIdToken?: string): Promise<StoredPushSub[]> {
   try {
-    const db = getServerDb();
-    if (db) {
-      const snap = await getDoc(doc(db, "site_settings", "admin_push_subscriptions"));
-      if (snap.exists() && Array.isArray(snap.data().items)) {
-        return snap.data().items as StoredPushSub[];
+    const adminDb = getOptionalAdminDb();
+    if (adminDb) {
+      const snap = await adminDb.collection("site_settings").doc("admin_push_subscriptions").get();
+      if (snap.exists && Array.isArray(snap.data()?.items)) {
+        return snap.data()!.items as StoredPushSub[];
+      }
+    } else if (adminIdToken) {
+      const docData = await firestoreRestGetDoc("site_settings/admin_push_subscriptions", adminIdToken);
+      if (Array.isArray(docData?.items)) {
+        return docData.items as StoredPushSub[];
       }
     }
   } catch {}
@@ -961,18 +1132,19 @@ async function loadAdminPushSubscriptions(): Promise<StoredPushSub[]> {
   return [];
 }
 
-async function saveAdminPushSubscriptions(subs: StoredPushSub[]): Promise<void> {
+async function saveAdminPushSubscriptions(subs: StoredPushSub[], adminIdToken?: string): Promise<void> {
   try {
     fs.writeFileSync(pushSubsPath, JSON.stringify(subs, null, 2), "utf8");
   } catch {}
+  const payload = { items: subs, updatedAt: new Date().toISOString() };
   try {
-    const db = getServerDb();
-    if (db) {
-      await setDoc(
-        doc(db, "site_settings", "admin_push_subscriptions"),
-        { items: subs, updatedAt: new Date().toISOString() },
-        { merge: true }
-      );
+    const adminDb = getOptionalAdminDb();
+    if (adminDb) {
+      await adminDb.collection("site_settings").doc("admin_push_subscriptions").set(payload, { merge: true });
+      return;
+    }
+    if (adminIdToken) {
+      await firestoreRestPatchDoc("site_settings/admin_push_subscriptions", payload, adminIdToken);
     }
   } catch (err) {
     console.warn("[PUSH] Could not sync subscriptions to Firestore:", err);
@@ -1049,11 +1221,12 @@ app.get("/api/push/vapid-public-key", (_req, res) => {
 
 app.post("/api/push/subscribe", requireAdminAuth, strictApiLimiter, async (req, res) => {
   const authUser = (req as any).authUser as { uid: string; email: string };
+  const adminIdToken = (req as any).idToken as string | undefined;
   const { subscription, deviceLabel } = req.body || {};
   if (!subscription?.endpoint || !subscription?.keys?.p256dh || !subscription?.keys?.auth) {
     return res.status(400).json({ error: "Assinatura Push inválida." });
   }
-  const current = await loadAdminPushSubscriptions();
+  const current = await loadAdminPushSubscriptions(adminIdToken);
   const next: StoredPushSub[] = [
     {
       endpoint: String(subscription.endpoint),
@@ -1067,16 +1240,17 @@ app.post("/api/push/subscribe", requireAdminAuth, strictApiLimiter, async (req, 
     },
     ...current.filter((s) => s.endpoint !== subscription.endpoint),
   ].slice(0, 15);
-  await saveAdminPushSubscriptions(next);
+  await saveAdminPushSubscriptions(next, adminIdToken);
   return res.json({ success: true, totalDevices: next.length });
 });
 
 app.post("/api/push/unsubscribe", requireAdminAuth, async (req, res) => {
+  const adminIdToken = (req as any).idToken as string | undefined;
   const { endpoint } = req.body || {};
   if (!endpoint) return res.json({ success: true });
-  const current = await loadAdminPushSubscriptions();
+  const current = await loadAdminPushSubscriptions(adminIdToken);
   const next = current.filter((s) => s.endpoint !== endpoint);
-  await saveAdminPushSubscriptions(next);
+  await saveAdminPushSubscriptions(next, adminIdToken);
   return res.json({ success: true, totalDevices: next.length });
 });
 
@@ -1140,18 +1314,20 @@ function getDefaultWhatsAppConfig(): WhatsAppAlertConfig {
   };
 }
 
-async function loadWhatsAppAlertConfig(): Promise<WhatsAppAlertConfig & { updatedAt?: string }> {
+async function loadWhatsAppAlertConfig(adminIdToken?: string): Promise<WhatsAppAlertConfig & { updatedAt?: string }> {
   const defaults = getDefaultWhatsAppConfig();
   let remoteCfg: (Partial<WhatsAppAlertConfig> & { updatedAt?: string }) | null = null;
   let localCfg: (Partial<WhatsAppAlertConfig> & { updatedAt?: string }) | null = null;
 
   try {
-    const db = getServerDb();
-    if (db) {
-      const snap = await getDoc(doc(db, "site_settings", "whatsapp_alerts"));
-      if (snap.exists()) {
+    const adminDb = getOptionalAdminDb();
+    if (adminDb) {
+      const snap = await adminDb.collection("site_settings").doc("whatsapp_alerts").get();
+      if (snap.exists) {
         remoteCfg = snap.data() as Partial<WhatsAppAlertConfig> & { updatedAt?: string };
       }
+    } else if (adminIdToken) {
+      remoteCfg = await firestoreRestGetDoc("site_settings/whatsapp_alerts", adminIdToken);
     }
   } catch {}
 
@@ -1171,7 +1347,13 @@ async function loadWhatsAppAlertConfig(): Promise<WhatsAppAlertConfig & { update
   }
 
   if (localCfg) return { ...defaults, ...localCfg };
-  if (remoteCfg) return { ...defaults, ...remoteCfg };
+  if (remoteCfg) {
+    const hydrated = { ...defaults, ...remoteCfg };
+    try {
+      fs.writeFileSync(whatsappConfigPath, JSON.stringify(hydrated, null, 2), "utf8");
+    } catch {}
+    return hydrated;
+  }
   return defaults;
 }
 
@@ -1499,8 +1681,8 @@ async function sendAdminWhatsAppAlert(
   }
 }
 
-app.get("/api/admin/whatsapp-alerts/config", requireAdminAuth, async (_req, res) => {
-  const cfg = await loadWhatsAppAlertConfig();
+app.get("/api/admin/whatsapp-alerts/config", requireAdminAuth, async (req, res) => {
+  const cfg = await loadWhatsAppAlertConfig((req as any).idToken);
   return res.json({
     enabled: cfg.enabled,
     provider: cfg.provider,
@@ -2302,19 +2484,17 @@ app.post("/api/send-cancelled-booking-email", requireAuth, strictApiLimiter, asy
 
   // Securely release public booked_slots/{bookingId} after verifying ownership or admin role
   try {
-    const serverDb = getServerDb();
-    if (serverDb) {
-      const cleanId = String(rawBookingId).trim();
-      const bookingRef = doc(serverDb, "bookings", cleanId);
-      const bookingSnap = await getDoc(bookingRef);
-      const isAdminCaller = ADMIN_EMAILS.has(authUser.email);
-      const isOwnerCaller = bookingSnap.exists() && bookingSnap.data()?.userId === authUser.uid;
-
+    const adminDb = getOptionalAdminDb();
+    const cleanId = String(rawBookingId).trim();
+    if (adminDb) {
+      const bookingSnap = await adminDb.collection("bookings").doc(cleanId).get();
+      const isAdminCaller = await isVerifiedAdmin(authUser, (req as any).idToken);
+      const isOwnerCaller = bookingSnap.exists && bookingSnap.data()?.userId === authUser.uid;
       if (isAdminCaller || isOwnerCaller) {
-        const slotRef = doc(serverDb, "booked_slots", cleanId);
-        const slotSnap = await getDoc(slotRef);
-        if (slotSnap.exists()) {
-          await updateDoc(slotRef, { status: "Cancelada" });
+        const slotRef = adminDb.collection("booked_slots").doc(cleanId);
+        const slotSnap = await slotRef.get();
+        if (slotSnap.exists) {
+          await slotRef.update({ status: "Cancelada" });
         }
       }
     }
@@ -2797,35 +2977,52 @@ const handleInfinitePayWebhook = async (req: express.Request, res: express.Respo
   // Processa Baixa Automática da Reserva no Firestore se for um ID de reserva válido
   if (bookingId) {
     try {
+      const adminDb = getOptionalAdminDb();
       const db = getServerDb();
-      if (db) {
-        const bookingRef = doc(db, "bookings", bookingId);
-        const bookingSnap = await getDoc(bookingRef);
+      let bookingData: Record<string, any> | null = null;
 
-        if (bookingSnap.exists()) {
-          const bookingData = bookingSnap.data();
+      if (adminDb) {
+        const bookingRef = adminDb.collection("bookings").doc(bookingId);
+        const bookingSnap = await bookingRef.get();
+        if (bookingSnap.exists) {
+          bookingData = bookingSnap.data() || {};
           const paidAt = new Date().toISOString();
-
-          // Determina o status da reserva no sistema
-          const isApproved = ["approved", "paid", "paid_out", "success", "completed", "pago", "aprovado"].some(s => rawStatus.includes(s));
+          const isApproved = ["approved", "paid", "paid_out", "success", "completed", "pago", "aprovado"].some((s) =>
+            rawStatus.includes(s)
+          );
           const newStatus = isApproved ? "Reservada" : "Pendente";
-
-          // Atualiza status no Firestore — só marca depositPaid=true quando realmente aprovado
-          await updateDoc(bookingRef, {
+          await bookingRef.update({
             depositPaid: isApproved,
             ...(isApproved ? { depositPaidAt: paidAt } : {}),
             status: newStatus,
             paymentStatus: isApproved ? "Aprovado" : "Pendente",
             paymentMethod: "infinitepay",
             transactionNsu: transaction_nsu,
-            receiptUrl: receipt_url,
-            updatedAt: paidAt
+            receiptUrl: receipt_url || "",
+            updatedAt: paidAt,
           });
+          await adminDb
+            .collection("booked_slots")
+            .doc(bookingId)
+            .set({ status: newStatus }, { merge: true })
+            .catch(() => {});
+        }
+      } else if (db) {
+        const bookingRef = doc(db, "bookings", bookingId);
+        const bookingSnap = await getDoc(bookingRef);
+        if (bookingSnap.exists()) {
+          bookingData = bookingSnap.data();
+        }
+      }
 
-          console.log(`✅ [WEBHOOK PROCESSADO] Reserva #${bookingId} atualizada para STATUS '${newStatus}' (approved=${isApproved}).`);
+      if (bookingData) {
+        const isApproved = ["approved", "paid", "paid_out", "success", "completed", "pago", "aprovado"].some(s => rawStatus.includes(s));
+        const newStatus = isApproved ? "Reservada" : "Pendente";
 
-          // Só envia e-mail de aprovação quando o pagamento foi realmente aprovado
-          if (isApproved) {
+        console.log(`✅ [WEBHOOK PROCESSADO] Reserva #${bookingId} atualizada para STATUS '${newStatus}' (approved=${isApproved}).`);
+
+        // Só envia e-mail de aprovação quando o pagamento foi realmente aprovado
+        if (isApproved) {
             // Trigger iPhone Push + WhatsApp Alert for Admin (Event 1: Deposit Paid)
             sendAdminPushNotification({
               title: `💰 Sinal Pago! Reserva #${bookingId}`,
@@ -2877,9 +3074,8 @@ const handleInfinitePayWebhook = async (req: express.Request, res: express.Respo
               console.warn("[WEBHOOK EMAIL ERROR]:", emailErr);
             }
           }
-        } else {
-          console.warn(`[WEBHOOK WARNING] Reserva #${bookingId} não encontrada no banco de dados para dar baixa.`);
-        }
+      } else {
+        console.warn(`[WEBHOOK WARNING] Reserva #${bookingId} não encontrada no banco de dados para dar baixa.`);
       }
     } catch (dbErr: any) {
       console.error("[WEBHOOK FIRESTORE ERROR] Erro ao dar baixa na reserva:", dbErr.message);
@@ -3106,25 +3302,31 @@ app.post("/api/admin/upload-photo", requireAdminAuth, strictApiLimiter, async (r
       .toLowerCase()
       .slice(0, 40);
     const mediaId = `media_${timestamp}_${cleanBaseName}`;
-    const db = getServerDb();
+    const adminIdToken = (req as any).idToken as string | undefined;
+    const adminDb = getOptionalAdminDb();
 
     const saveVariant = async (variantId: string, buf: Buffer, ext: "webp" | "png", category: string) => {
       const mimeType = ext === "png" ? "image/png" : "image/webp";
       const fileName = `${variantId}.${ext}`;
       fs.writeFileSync(path.join(photosDir, fileName), buf);
       const dataUrl = `data:${mimeType};base64,${buf.toString("base64")}`;
-      if (db && dataUrl.length < 900_000) {
+      if (dataUrl.length < 900_000) {
+        const docPayload = {
+          id: variantId,
+          filename: fileName,
+          mimeType,
+          sizeBytes: buf.length,
+          dataUrl,
+          permanent: true,
+          category,
+          createdAt: new Date().toISOString(),
+        };
         try {
-          await setDoc(doc(db, "site_media", variantId), {
-            id: variantId,
-            filename: fileName,
-            mimeType,
-            sizeBytes: buf.length,
-            dataUrl,
-            permanent: true,
-            category,
-            createdAt: new Date().toISOString(),
-          });
+          if (adminDb) {
+            await adminDb.collection("site_media").doc(variantId).set(docPayload);
+          } else if (adminIdToken) {
+            await firestoreRestPatchDoc(`site_media/${variantId}`, docPayload, adminIdToken);
+          }
         } catch (dbErr) {
           console.error(`Warning: Could not save site_media/${variantId}:`, dbErr);
         }

@@ -40,6 +40,11 @@ service cloud.firestore {
     //   - status: string (required, 'Simulada' | 'Pendente' | 'Aguardando Pagamento' | 'Reservada' | 'Concluída' | 'Cancelada')
     //   - depositPaid: bool (optional; must be false/absent on client create; admin/backend-only to set true)
     //   - paymentTxId: string (optional, <= 150; admin/backend-only)
+    //   - depositPaidAt: string (optional, <= 64; admin/backend-only on create)
+    //   - paymentMethod: string (optional, <= 60)
+    //   - paymentStatus: string (optional, <= 60; admin/backend-only on create)
+    //   - transactionNsu: string (optional, <= 150; admin/backend-only on create)
+    //   - receiptUrl: string | null (optional, <= 2048; admin/backend-only on create)
     //   - userId: string (required, 1..128, immutable)
     //   - createdAt, updatedAt: string (optional, <= 64)
     //   - clientCpfCnpj, clientCep, clientAddress, clientAddressNum, clientAddressComp,
@@ -56,9 +61,14 @@ service cloud.firestore {
     //   - bookingId: string (optional, 1..100)
     //   - createdAt: string (optional, <= 64)
     //
-    // Collections: settings, spaces, cowork_plans, site_settings, equipment,
+    // Collections: settings, spaces, cowork_plans, equipment,
     //              portfolio_items, site_media, stored_media
     //   - Public read for storefront/CMS; admin write only.
+    //
+    // Collection: site_settings
+    //   - Admin-only read for sensitive docs ('whatsapp_alerts', 'admin_push_subscriptions',
+    //     'waitlist', 'booking_inspections'); authenticated read for 'client_credits';
+    //     public read for storefront/CMS docs; admin write only.
     //
     // Collection: testimonials
     // Document ID: {testimonialId}
@@ -255,7 +265,8 @@ service cloud.firestore {
           'id', 'spaceId', 'spaceName', 'date', 'timeSlot', 'durationHours',
           'clientName', 'clientEmail', 'clientPhone', 'selectedEquipIds',
           'notes', 'totalPrice', 'status', 'createdAt', 'updatedAt',
-          'depositPaid', 'paymentTxId', 'userId',
+          'depositPaid', 'paymentTxId', 'depositPaidAt', 'paymentMethod',
+          'paymentStatus', 'transactionNsu', 'receiptUrl', 'userId',
           'clientCpfCnpj', 'clientCep', 'clientAddress', 'clientAddressNum',
           'clientAddressComp', 'clientAddressBairro', 'clientAddressCidade',
           'clientAddressUF', 'acceptedRules'
@@ -284,6 +295,12 @@ service cloud.firestore {
         isValidOptionalString(data, 'updatedAt', 0, 64) &&
         isValidOptionalBool(data, 'depositPaid') &&
         isValidOptionalString(data, 'paymentTxId', 0, 150) &&
+        isValidOptionalString(data, 'depositPaidAt', 0, 64) &&
+        isValidOptionalString(data, 'paymentMethod', 0, 60) &&
+        isValidOptionalString(data, 'paymentStatus', 0, 60) &&
+        isValidOptionalString(data, 'transactionNsu', 0, 150) &&
+        ((!('receiptUrl' in data) || data.receiptUrl == null) ||
+         isValidOptionalString(data, 'receiptUrl', 0, 2048)) &&
         data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
         isValidOptionalString(data, 'clientCpfCnpj', 0, 30) &&
         isValidOptionalString(data, 'clientCep', 0, 20) &&
@@ -486,6 +503,10 @@ service cloud.firestore {
         (request.resource.data.userId == request.auth.uid &&
          (!('depositPaid' in request.resource.data) || request.resource.data.depositPaid == false) &&
          !('paymentTxId' in request.resource.data) &&
+         !('depositPaidAt' in request.resource.data) &&
+         !('paymentStatus' in request.resource.data) &&
+         !('transactionNsu' in request.resource.data) &&
+         !('receiptUrl' in request.resource.data) &&
          request.resource.data.status in ['Simulada', 'Pendente', 'Aguardando Pagamento'])
       );
 
@@ -505,7 +526,14 @@ service cloud.firestore {
     match /booked_slots/{slotId} {
       allow read: if true;
       allow create: if isAuthenticated() && isValidBookedSlot(request.resource.data);
-      allow update: if isAdmin() && isValidBookedSlot(request.resource.data);
+      allow update: if isValidBookedSlot(request.resource.data) && (
+        isAdmin() ||
+        (isAuthenticated() &&
+         request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status']) &&
+         request.resource.data.status == 'Cancelada' &&
+         exists(/databases/$(database)/documents/bookings/$(slotId)) &&
+         get(/databases/$(database)/documents/bookings/$(slotId)).data.userId == request.auth.uid)
+      );
       allow delete: if isAdmin();
     }
 
@@ -526,7 +554,12 @@ service cloud.firestore {
     }
 
     match /site_settings/{docId} {
-      allow read: if true;
+      allow read: if !(docId in [
+          'whatsapp_alerts', 'admin_push_subscriptions', 'waitlist',
+          'booking_inspections', 'client_credits'
+        ]) ||
+        (docId == 'client_credits' && isAuthenticated()) ||
+        isAdmin();
       allow write: if isAdmin();
     }
 
