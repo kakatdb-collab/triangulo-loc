@@ -18,6 +18,7 @@ import { initializeApp as initFirebaseApp, getApps as getFirebaseApps } from "fi
 import { getFirestore as getFirebaseDb, doc, updateDoc, getDoc, setDoc, collection, query, where, getDocs } from "firebase/firestore";
 import { initializeApp as initAdminApp, getApps as getAdminApps } from "firebase-admin/app";
 import { getFirestore as getAdminFirestore } from "firebase-admin/firestore";
+import { runLogsBackup } from "./scripts/export-logs-backup.ts";
 
 dotenv.config();
 
@@ -947,24 +948,33 @@ app.post("/api/waitlist/notify", strictApiLimiter, async (req, res) => {
   const safeSlot = escapeHtml(timeSlot || "-");
   const safeHours = Number(durationHours) || 1;
 
-  // Persist to site_settings/waitlist (best-effort)
+  // Persist to site_settings/waitlist (Cloud Run Admin SDK first, then best-effort fallback)
   try {
-    const db = getServerDb();
-    if (db) {
-      const ref = doc(db, "site_settings", "waitlist");
-      const snap = await getDoc(ref);
-      const current = snap.exists() && Array.isArray(snap.data().items) ? snap.data().items : [];
-      const entry = {
-        id: `WL-${Date.now().toString(36).toUpperCase()}`,
-        name: String(name || "Interessado").slice(0, 120),
-        email: String(email).trim().toLowerCase().slice(0, 180),
-        phone: String(phone || "").slice(0, 40),
-        date: String(date).slice(0, 30),
-        timeSlot: String(timeSlot || "").slice(0, 50),
-        durationHours: safeHours,
-        createdAt: new Date().toISOString(),
-      };
-      await setDoc(ref, { items: [entry, ...current].slice(0, 100), updatedAt: new Date().toISOString() }, { merge: true });
+    const entry = {
+      id: `WL-${Date.now().toString(36).toUpperCase()}`,
+      name: String(name || "Interessado").slice(0, 120),
+      email: String(email).trim().toLowerCase().slice(0, 180),
+      phone: String(phone || "").slice(0, 40),
+      date: String(date).slice(0, 30),
+      timeSlot: String(timeSlot || "").slice(0, 50),
+      durationHours: safeHours,
+      createdAt: new Date().toISOString(),
+    };
+    const adminDb = getOptionalAdminDb();
+    if (adminDb) {
+      const ref = adminDb.collection("site_settings").doc("waitlist");
+      const snap = await ref.get();
+      const current = snap.exists && Array.isArray(snap.data()?.items) ? snap.data()!.items : [];
+      await ref.set({ items: [entry, ...current].slice(0, 100), updatedAt: new Date().toISOString() }, { merge: true });
+    } else {
+      const localWaitlistPath = path.join(process.cwd(), ".waitlist.json");
+      let current: any[] = [];
+      if (fs.existsSync(localWaitlistPath)) {
+        try {
+          current = JSON.parse(fs.readFileSync(localWaitlistPath, "utf8")) || [];
+        } catch {}
+      }
+      fs.writeFileSync(localWaitlistPath, JSON.stringify([entry, ...current].slice(0, 100), null, 2), "utf8");
     }
   } catch (err) {
     console.warn("[WAITLIST] Could not persist waitlist entry:", err);
@@ -1075,20 +1085,36 @@ const vapidKeysPath = path.join(process.cwd(), ".vapid-keys.json");
 const pushSubsPath = path.join(process.cwd(), ".push-subs.json");
 let cachedVapidKeys: { publicKey: string; privateKey: string } | null = null;
 
-function getOrInitVapidKeys(): { publicKey: string; privateKey: string } {
+async function getOrInitVapidKeys(): Promise<{ publicKey: string; privateKey: string }> {
   if (cachedVapidKeys) return cachedVapidKeys;
 
   const envPub = (process.env.VAPID_PUBLIC_KEY || "").trim();
   const envPriv = (process.env.VAPID_PRIVATE_KEY || "").trim();
   if (envPub && envPriv) {
     cachedVapidKeys = { publicKey: envPub, privateKey: envPriv };
-  } else if (fs.existsSync(vapidKeysPath)) {
+  } else {
+    // Cloud Run stateless durability: load persisted VAPID keys from Firestore before generating new ones
     try {
-      const parsed = JSON.parse(fs.readFileSync(vapidKeysPath, "utf8"));
-      if (parsed.publicKey && parsed.privateKey) {
-        cachedVapidKeys = { publicKey: parsed.publicKey, privateKey: parsed.privateKey };
+      const adminDb = getOptionalAdminDb();
+      if (adminDb) {
+        const snap = await adminDb.collection("site_settings").doc("vapid_keys").get();
+        if (snap.exists && snap.data()?.publicKey && snap.data()?.privateKey) {
+          cachedVapidKeys = {
+            publicKey: String(snap.data()!.publicKey),
+            privateKey: String(snap.data()!.privateKey),
+          };
+        }
       }
     } catch {}
+
+    if (!cachedVapidKeys && fs.existsSync(vapidKeysPath)) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(vapidKeysPath, "utf8"));
+        if (parsed.publicKey && parsed.privateKey) {
+          cachedVapidKeys = { publicKey: parsed.publicKey, privateKey: parsed.privateKey };
+        }
+      } catch {}
+    }
   }
 
   if (!cachedVapidKeys) {
@@ -1096,6 +1122,15 @@ function getOrInitVapidKeys(): { publicKey: string; privateKey: string } {
     cachedVapidKeys = { publicKey: generated.publicKey, privateKey: generated.privateKey };
     try {
       fs.writeFileSync(vapidKeysPath, JSON.stringify(cachedVapidKeys, null, 2), "utf8");
+    } catch {}
+    try {
+      const adminDb = getOptionalAdminDb();
+      if (adminDb) {
+        await adminDb
+          .collection("site_settings")
+          .doc("vapid_keys")
+          .set({ ...cachedVapidKeys, createdAt: new Date().toISOString() }, { merge: true });
+      }
     } catch {}
   }
 
@@ -1158,7 +1193,7 @@ async function sendAdminPushNotification(payload: {
   tag?: string;
 }): Promise<{ sent: number; failed: number }> {
   try {
-    getOrInitVapidKeys();
+    await getOrInitVapidKeys();
     const subs = await loadAdminPushSubscriptions();
     if (!subs.length) return { sent: 0, failed: 0 };
 
@@ -1214,8 +1249,8 @@ async function sendAdminPushNotification(payload: {
 }
 
 // VAPID public key is intentionally public (only subscribe/test require admin auth)
-app.get("/api/push/vapid-public-key", (_req, res) => {
-  const keys = getOrInitVapidKeys();
+app.get("/api/push/vapid-public-key", async (_req, res) => {
+  const keys = await getOrInitVapidKeys();
   return res.json({ publicKey: keys.publicKey });
 });
 
@@ -1791,20 +1826,37 @@ app.post("/api/admin/whatsapp-alerts/test", requireAdminAuth, strictApiLimiter, 
   return res.status(result.sent ? 200 : 400).json(result);
 });
 
-// Signed public endpoint to download a generated booking contract PDF (used by WhatsApp/Telegram document delivery)
-app.get("/api/contracts/:bookingId/pdf", (req, res) => {
+// Signed public endpoint to download a generated booking contract PDF (stateless Cloud Run safe)
+app.get("/api/contracts/:bookingId/pdf", async (req, res) => {
   const safeId = String(req.params.bookingId || "").replace(/[^a-zA-Z0-9_-]/g, "");
   const token = String(req.query.token || "");
   if (!safeId || !token || token !== signContractToken(safeId)) {
     return res.status(403).send("Link de contrato inválido ou expirado.");
   }
   const filePath = path.join(contractsStorageDir, `${safeId}.pdf`);
-  if (!fs.existsSync(filePath)) {
-    return res.status(404).send("PDF do contrato não encontrado.");
+  if (fs.existsSync(filePath)) {
+    res.setHeader("Content-Type", "application/pdf");
+    res.setHeader("Content-Disposition", `inline; filename="Contrato_Locacao_Estudio_${safeId}.pdf"`);
+    return res.sendFile(filePath);
   }
-  res.setHeader("Content-Type", "application/pdf");
-  res.setHeader("Content-Disposition", `inline; filename="Contrato_Locacao_Estudio_${safeId}.pdf"`);
-  return res.sendFile(filePath);
+
+  // Stateless Cloud Run fallback: regenerate PDF on the fly from Firestore booking record
+  try {
+    const adminDb = getOptionalAdminDb();
+    if (adminDb) {
+      const snap = await adminDb.collection("bookings").doc(safeId).get();
+      if (snap.exists) {
+        const pdfBuf = generateServerBookingContractPDF({ id: safeId, ...snap.data() });
+        res.setHeader("Content-Type", "application/pdf");
+        res.setHeader("Content-Disposition", `inline; filename="Contrato_Locacao_Estudio_${safeId}.pdf"`);
+        return res.send(pdfBuf);
+      }
+    }
+  } catch (err) {
+    console.warn("[CONTRACT] Cloud Run dynamic PDF fallback error:", err);
+  }
+
+  return res.status(404).send("PDF do contrato não encontrado.");
 });
 
 // Client chat message -> triggers instant iPhone Push + WhatsApp Alert to Admin
@@ -1833,7 +1885,6 @@ app.post("/api/push/notify-chat", requireAuth, strictApiLimiter, async (req, res
 // Admin Backup & Daily Export API Endpoints
 app.get("/api/admin/trigger-backup", requireAdminAuth, strictApiLimiter, async (req, res) => {
   try {
-    const { runLogsBackup } = await import("./scripts/export-logs-backup.ts");
     const result = await runLogsBackup();
     return res.json({
       success: true,
@@ -3483,7 +3534,6 @@ async function startServer() {
     const TWENTY_FOUR_HOURS = 24 * 60 * 60 * 1000;
     setTimeout(async () => {
       try {
-        const { runLogsBackup } = await import("./scripts/export-logs-backup.ts");
         await runLogsBackup();
       } catch (err) {
         console.warn("[DAILY EXPORT SCHEDULE] Initial snapshot deferred:", err);
@@ -3492,25 +3542,24 @@ async function startServer() {
 
     setInterval(async () => {
       try {
-        const { runLogsBackup } = await import("./scripts/export-logs-backup.ts");
         await runLogsBackup();
       } catch (err) {
         console.warn("[DAILY EXPORT SCHEDULE] Daily snapshot failed:", err);
       }
     }, TWENTY_FOUR_HOURS);
 
-    // Automated 24h Pre-Session Reminder Job (runs every hour)
+    // Automated 24h Pre-Session Reminder Job (runs every hour; uses Admin SDK on Cloud Run)
     const run24hSessionReminders = async () => {
       try {
-        const db = getServerDb();
-        if (!db) return;
+        const adminDb = getOptionalAdminDb();
+        if (!adminDb) return;
         const tomorrow = new Date(Date.now() + 24 * 60 * 60 * 1000);
         const yyyy = tomorrow.getFullYear();
         const mm = String(tomorrow.getMonth() + 1).padStart(2, "0");
         const dd = String(tomorrow.getDate()).padStart(2, "0");
         const tomorrowIso = `${yyyy}-${mm}-${dd}`;
 
-        const snap = await getDocs(query(collection(db, "bookings"), where("date", "==", tomorrowIso)));
+        const snap = await adminDb.collection("bookings").where("date", "==", tomorrowIso).get();
         if (snap.empty) return;
 
         const transporter = getSMTPTransporter();
@@ -3546,7 +3595,7 @@ async function startServer() {
               subject: `⏰ Lembrete: Sua sessão no Triângulo Estúdio é amanhã (${dd}/${mm}) às ${safeSlot}`,
               html: buildStandardEmail("⏰ Lembrete de Sessão — Amanhã!", "LEMBRETE 24H", `Reserva #${safeId} • ${dd}/${mm}/${yyyy} (${safeSlot})`, reminderBody),
             });
-            await updateDoc(bDoc.ref, { reminder24hSent: true, reminder24hSentAt: new Date().toISOString() });
+            await bDoc.ref.update({ reminder24hSent: true, reminder24hSentAt: new Date().toISOString() });
             console.log(`⏰ [REMINDER 24H] Lembrete enviado para ${b.clientEmail} (Reserva #${safeId}).`);
           } catch (mailErr) {
             console.warn(`[REMINDER 24H] Erro ao enviar lembrete para #${safeId}:`, mailErr);

@@ -39,15 +39,22 @@ export interface BackupStructure {
 }
 
 let adminDb: any = null;
-try {
-  const adminApp = getApps().length === 0
-    ? initAdminApp({ projectId: firebaseConfig.projectId })
-    : getApps()[0]!;
+const hasServerCredentials = Boolean(
+  process.env.K_SERVICE ||
+    process.env.GOOGLE_CLOUD_PROJECT ||
+    (process.env.GOOGLE_APPLICATION_CREDENTIALS && fs.existsSync(process.env.GOOGLE_APPLICATION_CREDENTIALS))
+);
+if (hasServerCredentials) {
+  try {
+    const adminApp = getApps().length === 0
+      ? initAdminApp({ projectId: firebaseConfig.projectId })
+      : getApps()[0]!;
 
-  const dbId = firebaseConfig.firestoreDatabaseId || "(default)";
-  adminDb = getAdminFirestore(adminApp, dbId);
-} catch (e) {
-  console.warn("[BACKUP ENGINE] Admin SDK setup warning:", e);
+    const dbId = firebaseConfig.firestoreDatabaseId || "(default)";
+    adminDb = getAdminFirestore(adminApp, dbId);
+  } catch (e) {
+    console.warn("[BACKUP ENGINE] Admin SDK setup warning:", e);
+  }
 }
 
 async function fetchCollectionData(colName: string, orderField?: string): Promise<any[]> {

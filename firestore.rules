@@ -50,6 +50,8 @@ service cloud.firestore {
     //   - clientCpfCnpj, clientCep, clientAddress, clientAddressNum, clientAddressComp,
     //     clientAddressBairro, clientAddressCidade, clientAddressUF: string (optional, bounded)
     //   - acceptedRules: bool (optional)
+    //   - reminder24hSent: bool (optional; admin/backend-only)
+    //   - reminder24hSentAt: string (optional, <= 64; admin/backend-only)
     //
     // Collection: booked_slots (Public non-PII availability calendar)
     // Document ID: {slotId}
@@ -67,7 +69,7 @@ service cloud.firestore {
     //
     // Collection: site_settings
     //   - Admin-only read for sensitive docs ('whatsapp_alerts', 'admin_push_subscriptions',
-    //     'waitlist', 'booking_inspections'); authenticated read for 'client_credits';
+    //     'waitlist', 'booking_inspections', 'vapid_keys'); authenticated read for 'client_credits';
     //     public read for storefront/CMS docs; admin write only.
     //
     // Collection: testimonials
@@ -269,7 +271,7 @@ service cloud.firestore {
           'paymentStatus', 'transactionNsu', 'receiptUrl', 'userId',
           'clientCpfCnpj', 'clientCep', 'clientAddress', 'clientAddressNum',
           'clientAddressComp', 'clientAddressBairro', 'clientAddressCidade',
-          'clientAddressUF', 'acceptedRules'
+          'clientAddressUF', 'acceptedRules', 'reminder24hSent', 'reminder24hSentAt'
         ]) &&
         hasRequiredFields([
           'id', 'spaceId', 'date', 'timeSlot',
@@ -310,7 +312,9 @@ service cloud.firestore {
         isValidOptionalString(data, 'clientAddressBairro', 0, 100) &&
         isValidOptionalString(data, 'clientAddressCidade', 0, 100) &&
         isValidOptionalString(data, 'clientAddressUF', 0, 10) &&
-        isValidOptionalBool(data, 'acceptedRules');
+        isValidOptionalBool(data, 'acceptedRules') &&
+        isValidOptionalBool(data, 'reminder24hSent') &&
+        isValidOptionalString(data, 'reminder24hSentAt', 0, 64);
     }
 
     function isValidBookedSlot(data) {
@@ -507,6 +511,8 @@ service cloud.firestore {
          !('paymentStatus' in request.resource.data) &&
          !('transactionNsu' in request.resource.data) &&
          !('receiptUrl' in request.resource.data) &&
+         !('reminder24hSent' in request.resource.data) &&
+         !('reminder24hSentAt' in request.resource.data) &&
          request.resource.data.status in ['Simulada', 'Pendente', 'Aguardando Pagamento'])
       );
 
@@ -556,7 +562,7 @@ service cloud.firestore {
     match /site_settings/{docId} {
       allow read: if !(docId in [
           'whatsapp_alerts', 'admin_push_subscriptions', 'waitlist',
-          'booking_inspections', 'client_credits'
+          'booking_inspections', 'vapid_keys', 'client_credits'
         ]) ||
         (docId == 'client_credits' && isAuthenticated()) ||
         isAdmin();
